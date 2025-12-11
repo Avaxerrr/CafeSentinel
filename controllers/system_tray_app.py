@@ -97,7 +97,7 @@ class SystemTrayController(QObject):
         self.setup_menu()
 
         # 4. Tray Icons (REVERSED ORDER: Last one spawns on the Left)
-        # Server (First -> Right) -> Router -> Internet -> Clients (Last -> Left)
+        # Server (First -> Right) -> Router -> Internet -> Game -> Clients (Last -> Left)
         self.trays = {
             "server": TrayItem(
                 obj=QSystemTrayIcon(),
@@ -117,6 +117,12 @@ class SystemTrayController(QObject):
                 icon_ok=QIcon(":/icons/internet_white"),
                 icon_bad=QIcon(":/icons/internet_red")
             ),
+            "game": TrayItem(
+                obj=QSystemTrayIcon(),
+                name="Game Server",
+                icon_ok=None,
+                icon_bad=None
+            ),
             "clients": TrayItem(
                 obj=QSystemTrayIcon(),
                 name="Active Clients",
@@ -127,13 +133,14 @@ class SystemTrayController(QObject):
 
         # 5. Init Icons
         for key, item in self.trays.items():
-            # 'item' is now strictly known as a TrayItem class
-            # 'item.obj' is strictly known as QSystemTrayIcon
             item.obj.setContextMenu(self.menu)
 
             if key == "clients":
                 item.obj.setIcon(self.generate_number_icon(0))
                 item.obj.setToolTip("Active Clients: 0")
+            elif key == "game":
+                item.obj.setIcon(self.generate_game_icon("--"))
+                item.obj.setToolTip("Game Server: Disabled")
             else:
                 if item.icon_ok:
                     item.obj.setIcon(item.icon_ok)
@@ -145,6 +152,7 @@ class SystemTrayController(QObject):
 
         # 6. Worker Signals
         self.worker.sig_status_update.connect(self.update_infrastructure_icons)
+        self.worker.sig_status_update.connect(self.update_game_icon)  # <-- NEW
         self.worker.sig_pc_update.connect(self.update_client_count)
 
         # 6.5. Listen for config changes
@@ -159,6 +167,15 @@ class SystemTrayController(QObject):
         self.worker_thread.start()
 
         self.start_api_server()
+
+        # --- Log System Info on Startup for Verification ---
+        from models.system_monitor import SystemMonitor
+        try:
+            info = SystemMonitor.get_hardware_info()
+            AppLogger.log(f"Host System: {info['cpu']['model']} | {info['ram']['total_gb']}GB RAM | {info['os']}",
+                          category="SYSTEM")
+        except Exception:
+            AppLogger.log("System Info init partial failure", category="WARNING")
 
         # 8. Watchdog Heartbeat
         self.watchdog_timer = QTimer(self)
@@ -205,19 +222,143 @@ class SystemTrayController(QObject):
         self.menu.addAction(self.action_quit)
 
     def update_infrastructure_icons(self, status_dict):
-        def update_single(key, is_online):
+        def update_single(key, is_online, latency, jitter):
             item = self.trays[key]
 
             # Check if this specific tray is visible before updating tooltip/icon
             if item.obj.isVisible():
                 if item.icon_ok and item.icon_bad:
                     item.obj.setIcon(item.icon_ok if is_online else item.icon_bad)
-                status = "ONLINE" if is_online else "OFFLINE"
-                item.obj.setToolTip(f"{item.name}: {status}\nLast Scan: {status_dict['timestamp']}")
 
-        update_single("router", status_dict["router"])
-        update_single("server", status_dict["server"])
-        update_single("internet", status_dict["internet"])
+                status_text = "ONLINE" if is_online else "OFFLINE"
+
+                # Build Advanced Tooltip
+                tooltip = f"{item.name}: {status_text}"
+
+                if is_online and latency is not None:
+                    tooltip += f"\nLatency: {latency} ms"
+                    if jitter is not None and jitter > 0:
+                        tooltip += f"\nJitter: {jitter} ms"
+
+                tooltip += f"\nLast Scan: {status_dict.get('timestamp', 'N/A')}"
+
+                item.obj.setToolTip(tooltip)
+
+        # Extract FLAT keys from SentinelWorker and pass them explicitly
+
+        # Router
+        update_single(
+            "router",
+            status_dict.get("router", False),
+            status_dict.get("router_latency"),
+            status_dict.get("router_jitter")
+        )
+
+        # Server
+        update_single(
+            "server",
+            status_dict.get("server", False),
+            status_dict.get("server_latency"),
+            status_dict.get("server_jitter")
+        )
+
+        # Internet
+        update_single(
+            "internet",
+            status_dict.get("internet", False),
+            status_dict.get("internet_latency"),
+            status_dict.get("internet_jitter")
+        )
+
+    # --- NEW: Game Server Icon Update ---
+    def update_game_icon(self, status_dict):
+        """Updates the game server tray icon with latency data."""
+        item = self.trays["game"]
+
+        if not item.obj.isVisible():
+            return
+
+        game_enabled = status_dict.get("game_enabled", False)
+
+        if not game_enabled:
+            item.obj.setIcon(self.generate_game_icon("--"))
+            item.obj.setToolTip("Game Server: Disabled")
+            return
+
+        game_id = status_dict.get("game_id", "").upper()
+        region = status_dict.get("game_region", "").upper()
+        latency = status_dict.get("game_latency")
+        jitter = status_dict.get("game_jitter")
+        loss = status_dict.get("game_loss")
+
+        # Generate icon with latency value
+        if latency is not None:
+            # Color-code based on latency quality
+            if latency < 50:
+                color = "#00FF00"  # Green (Good)
+            elif latency < 100:
+                color = "#FFFF00"  # Yellow (OK)
+            else:
+                color = "#FF6600"  # Orange (Bad)
+
+            icon = self.generate_game_icon(str(int(latency)), color)
+        else:
+            icon = self.generate_game_icon("?", "#888888")
+
+        item.obj.setIcon(icon)
+
+        # Build tooltip
+        tooltip = f"Game Server: {game_id}\nRegion: {region}"
+
+        if latency is not None:
+            tooltip += f"\nLatency: {latency} ms"
+            if jitter is not None and jitter > 0:
+                tooltip += f"\nJitter: {jitter} ms"
+            if loss is not None:
+                tooltip += f"\nPacket Loss: {loss}%"
+        else:
+            tooltip += "\nStatus: No Data"
+
+        tooltip += f"\nLast Scan: {status_dict.get('timestamp', 'N/A')}"
+
+        item.obj.setToolTip(tooltip)
+
+    def generate_game_icon(self, text, color="#00C853"):
+        """Generate a game server icon with dynamic text and color."""
+        size = 64
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        # Background
+        bg_color = QColor("#1E1E1E")
+        painter.setBrush(QBrush(bg_color))
+        painter.setPen(Qt.NoPen)
+        rect = QRect(0, 0, size, size)
+        painter.drawRoundedRect(rect, 15, 15)
+
+        # Text (latency value)
+        text_color = QColor(color)
+        painter.setPen(text_color)
+
+        # Adjust font size based on text length
+        if len(text) <= 2:
+            font_size = 28
+        elif len(text) == 3:
+            font_size = 22
+        else:
+            font_size = 18
+
+        font = QFont("SUSE", font_size)
+        font.setWeight(QFont.Bold)
+        font.setStyleStrategy(QFont.StyleStrategy.PreferQuality)
+        font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+
+        painter.setFont(font)
+        painter.drawText(rect, Qt.AlignCenter, text)
+        painter.end()
+        return QIcon(pixmap)
 
     def update_client_count(self, pc_data_list):
         online_count = sum(1 for pc in pc_data_list if pc['is_alive'])

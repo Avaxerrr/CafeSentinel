@@ -4,6 +4,7 @@ from flask import Flask, request, jsonify
 from flask_cors import CORS
 from models.app_logger import AppLogger
 from models.config_manager import ConfigManager
+from models.system_monitor import SystemMonitor
 
 app = Flask(__name__)
 CORS(app)
@@ -241,6 +242,45 @@ def delete_archived_log(filename):
             "status": "error",
             "message": "Deletion failed"
         }), 500
+
+# ============= SYSTEM INFO ENDPOINTS =============
+@app.route('/api/system/info', methods=['GET'])
+def get_system_info():
+    """
+    Returns static hardware information (CPU, GPU, RAM, OS).
+    Cached on first request.
+    """
+    try:
+        info = SystemMonitor.get_hardware_info()
+        return jsonify({
+            "status": "success",
+            "info": info
+        })
+    except Exception as e:
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+
+@app.route('/api/system/telemetry', methods=['GET'])
+def get_system_telemetry():
+    """
+    Returns ON-DEMAND dynamic stats (CPU, RAM, Disk).
+    Call this every 5-30 seconds from Manager App if needed.
+    """
+    try:
+        telemetry = SystemMonitor.get_telemetry()
+        return jsonify({
+            "status": "success",
+            "telemetry": telemetry
+        })
+    except Exception as e:
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
 
 # Error handlers
 @app.errorhandler(404)

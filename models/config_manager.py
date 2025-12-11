@@ -58,6 +58,10 @@ class ConfigManager(QObject):
             "batch_delay_seconds": 30,
             "hourly_snapshot_enabled": True
         },
+        "telemetry_settings": {
+            "enabled": True,
+            "disk_warning_threshold_gb": 10
+        },
         "discord_settings": {
             "enabled": False,
             "shop_name": "My Internet Cafe",
@@ -74,7 +78,13 @@ class ConfigManager(QObject):
                 "internet": True,
                 "clients": True
             }
-        }
+        },
+        "game_monitoring": {
+            "enabled": True,
+            "active_game": "dota2",
+            "selected_region": "sgp",
+            "sample_count": 3
+        },
     }
 
     def __new__(cls):
@@ -252,7 +262,8 @@ class ConfigManager(QObject):
             'screenshot_settings',
             'discord_settings',
             'verification_settings',
-            'occupancy_settings'
+            'occupancy_settings',
+            'telemetry_settings'
         ]
 
         for key in required_keys:
@@ -278,6 +289,28 @@ class ConfigManager(QObject):
                 AppLogger.log("Validation failed: Invalid monitor interval", category="CONFIG")
                 return False, "Invalid monitor interval (1-60)"
 
+        # --- Validate Telemetry ---
+        telemetry = config.get('telemetry_settings', {})
+        if 'disk_warning_threshold_gb' in telemetry:
+            val = telemetry['disk_warning_threshold_gb']
+            if not isinstance(val, (int, float)) or val < 0:
+                AppLogger.log("Validation warning: Invalid disk threshold. Resetting to 10GB.", category="CONFIG")
+                config.setdefault('telemetry_settings', {})['disk_warning_threshold_gb'] = 10
+
+        # Validate game monitoring
+        if "game_monitoring" not in config:
+            config["game_monitoring"] = self.DEFAULT_CONFIG["game_monitoring"].copy()
+
+        game_cfg = config["game_monitoring"]
+        if "enabled" not in game_cfg:
+            game_cfg["enabled"] = False
+        if "active_game" not in game_cfg:
+            game_cfg["active_game"] = "dota2"
+        if "selected_region" not in game_cfg:
+            game_cfg["selected_region"] = "sgp"
+        if "sample_count" not in game_cfg:
+            game_cfg["sample_count"] = 3
+
         # ---Validate Tray Visibility (Prevents "Hide All" via API) ---
         sys_settings = config.get('system_settings', {})
         visibility = sys_settings.get('tray_visibility', {})
@@ -290,9 +323,6 @@ class ConfigManager(QObject):
                     visibility.get('internet', False) or
                     visibility.get('clients', False)
             )
-            # Only enforce if Stealth Mode is OFF.
-            # If Stealth is ON, it's okay for these to be False (since everything is hidden anyway).
-            # But to be safe and avoid confusion when Stealth is toggled OFF later, we enforce it globally.
             if not any_visible:
                 AppLogger.log("Validation failed: All tray icons disabled", category="CONFIG")
                 return False, "At least one tray icon must be enabled!"

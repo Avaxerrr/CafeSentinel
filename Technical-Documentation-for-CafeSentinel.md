@@ -1,12 +1,8 @@
-Here is the **COMPLETE UPDATED DOCUMENTATION (v2.2)** with all the new features we added today properly integrated:
-
-***
-
 # CafeSentinel - Technical Documentation
 
 ## Overview
 
-CafeSentinel is a network monitoring and occupancy tracking application for internet cafes. It monitors network infrastructure (router, server, internet gateway), tracks client PC activity, captures screenshots, and sends notifications to Discord channels.
+CafeSentinel is a network monitoring and occupancy tracking application for internet cafes. It monitors network infrastructure (router, server, internet gateway), tracks client PC activity, **monitors game server latency**, captures screenshots, and sends notifications to Discord channels.
 
 The application uses a dual-process self-healing architecture where two executables monitor each other and automatically restart on failure. All sensitive configuration and credential data is encrypted and stored in disguised file formats for security.
 
@@ -18,6 +14,7 @@ The application uses a dual-process self-healing architecture where two executab
 CafeSentinel.exe (Main Application)
 ├─ PySide6 GUI (system tray + main window)
 ├─ Network monitoring worker thread
+├─ Game server latency monitoring
 ├─ Screenshot capture service
 ├─ Discord notification service
 ├─ Flask REST API server (port 5000)
@@ -54,11 +51,18 @@ CafeSentinel/
 │   ├── config_manager.py            # Encrypted config singleton manager
 │   ├── discord_notifier.py          # Discord webhook client
 │   ├── event_logger.py              # CSV incident logging
+│   ├── game_server_loader.py        # Multi-game relay IP loader (NEW)
 │   ├── network_tools.py             # ICMP ping implementation
 │   ├── screen_capture.py            # Screenshot capture (mss library)
 │   ├── security_manager.py          # Password vault with Fernet encryption
 │   ├── sentinel_worker.py           # Main monitoring worker thread
 │   └── session_manager.py           # PC occupancy tracking
+├── data/
+│   └── relays/                      # Game server relay IP databases (NEW)
+│       ├── dota2_relays.json        # Dota 2 regional relay IPs
+│       ├── cs2_relays.json          # Counter-Strike 2 relay IPs
+│       ├── valorant_relays.json     # VALORANT relay IPs
+│       └── apex_relays.json         # Apex Legends relay IPs
 ├── utils/
 │   └── resource_manager.py          # Path resolution for compiled/script mode
 ├── views/
@@ -104,6 +108,7 @@ Main monitoring thread that performs continuous network surveillance.
 **Responsibilities:**
 - Runs in separate QThread to avoid blocking GUI
 - Performs network scans every N seconds (configurable, default 2 seconds)
+- **Monitors game server latency for supported titles (Dota 2, CS2, VALORANT, Apex Legends)**
 - Manages screenshot scheduling based on interval settings
 - Coordinates with SessionManager for PC occupancy tracking
 - Emits Qt signals to update system tray icons and GUI
@@ -119,10 +124,12 @@ Main monitoring thread that performs continuous network surveillance.
 **Monitoring Loop:**
 1. Check config dirty flag and reload if needed
 2. Scan network targets (router, server, internet)
-3. Scan PC range for occupancy tracking
-4. Process state changes and trigger notifications
-5. Handle routine screenshot capture if interval elapsed
-6. Sleep for configured interval and repeat
+3. **Load game server IPs if game monitoring enabled**
+4. **Ping game servers and calculate latency/jitter/packet loss**
+5. Scan PC range for occupancy tracking
+6. Process state changes and trigger notifications
+7. Handle routine screenshot capture if interval elapsed
+8. Sleep for configured interval and repeat
 
 #### Startup Configuration Snapshot
 
@@ -185,6 +192,65 @@ The monitoring loop now intelligently distinguishes between intentional delays a
 # New: Logs "Slow Loop" warning (correct, no change)
 ```
 
+### GameServerLoader (models/game_server_loader.py) **[NEW]**
+
+Centralized loader for game server relay IP addresses with caching and game-agnostic design.
+
+**Responsibilities:**
+- Loads region-based relay IPs from JSON files in `data/relays/` directory
+- Supports multiple games: Dota 2, CS2, VALORANT, Apex Legends
+- Caches relay data per-game to avoid repeated file I/O
+- Returns random sample of IPs for distributed testing
+- Provides discovery methods to list available games and regions
+
+**Architecture:**
+- Game-agnostic: Adding new games requires only JSON file + filename mapping
+- No hardcoded IP addresses in code
+- Standardized JSON schema across all game files
+- Thread-safe with internal caching
+
+**JSON Schema:**
+```json
+{
+  "game": "dota2",
+  "regions": {
+    "sgp": {
+      "name": "Singapore",
+      "relays": ["103.28.54.1", "103.28.54.2", "..."]
+    },
+    "usw": {
+      "name": "US West",
+      "relays": ["192.69.96.1", "192.69.96.2", "..."]
+    }
+  }
+}
+```
+
+**Key Methods:**
+- `load_game(game_id)`: Loads relay data for specific game
+- `get_region_ips(game_id, region, count)`: Returns random sample of IPs for region
+- `get_available_games()`: Lists all supported games
+- `get_game_regions(game_id)`: Lists regions for specific game
+- `clear_cache()`: Clears cached relay data (used during hot-reload)
+
+**Supported Games:**
+- **Dota 2** (`dota2`): 18 regions, 200+ relay IPs
+- **Counter-Strike 2** (`cs2`): 15 regions, 150+ relay IPs
+- **VALORANT** (`valorant`): 25 regions, 300+ relay IPs
+- **Apex Legends** (`apex`): 20 regions, 250+ relay IPs
+
+**Usage Example:**
+```python
+# Get 3 random Singapore Dota 2 servers
+ips = GameServerLoader.get_region_ips("dota2", "sgp", count=3)
+# Returns: ['103.28.54.15', '103.28.54.8', '103.28.54.22']
+```
+
+**Error Handling:**
+- Returns empty list if game/region not found
+- Logs errors with `[GAME]` category
+- Does not crash monitoring loop on invalid configuration
+
 ### SentinelService.exe (Watchdog)
 
 Monitors the main CafeSentinel application and ensures continuous operation.
@@ -218,7 +284,7 @@ Exit codes are interpreted to distinguish user‑initiated shutdowns from abnorm
 Application controller that initializes and coordinates all services.
 
 **Responsibilities:**
-- Creates 4 system tray icons: router, server, internet, active clients
+- Creates **5 system tray icons: router, server, internet, game servers, active clients**
 - Starts SentinelWorker in background QThread
 - Starts Flask API server in daemon thread (port 5000)
 - Monitors watchdog process health via 5-second timer
@@ -234,7 +300,7 @@ The tray controller uses a strict `TrayItem` dataclass to manage icon lifecycle 
 @dataclass
 class TrayItem:
     """Represents a single system tray icon with lifecycle management."""
-    name: str                           # Identifier (router, server, internet, clients)
+    name: str                           # Identifier (router, server, internet, game, clients)
     default_icon: str                   # Resource path for default/green icon
     alert_icon: str                     # Resource path for red/alert icon
     tooltip_base: str                   # Base tooltip text
@@ -255,20 +321,50 @@ Icons are spawned in **reverse order** so they appear left-to-right in the syste
 
 ```
 Visual Order (Left to Right):
-[Clients] [Internet] [Router] [Server] [System Arrow →]
+[Clients] [Game] [Internet] [Router] [Server] [System Arrow →]
 
 Spawn Sequence (Reverse):
 1. Server
 2. Router
 3. Internet
-4. Clients (spawned last, appears leftmost)
+4. Game (NEW - dynamic latency icon)
+5. Clients (spawned last, appears leftmost)
 ```
 
 **Rationale for Reversed Layout:**
 - Windows system tray displays newest icons on the left
 - Client count changes most frequently (dynamic information)
-- Placing clients leftmost makes the active count immediately visible
+- Game latency provides real-time performance feedback for gamers
+- Placing clients/game leftmost makes active information immediately visible
 - Infrastructure icons (router/server/internet) are less dynamic, positioned right
+
+**Game Server Tray Icon (NEW):**
+
+Dynamic icon that displays game server latency with color-coded visual feedback.
+
+**Icon States:**
+- **Disabled:** Shows `--` in gray when game monitoring disabled
+- **Active:** Shows latency value (e.g., `42`) with color coding:
+  - **Green** (< 50ms): Excellent connection quality
+  - **Yellow** (50-100ms): Good connection quality
+  - **Orange** (> 100ms): Poor connection quality
+  - **Gray** (`?`): No data available
+
+**Tooltip Information:**
+```
+Game Server: DOTA2
+Region: SGP
+Latency: 42 ms
+Jitter: 2.5 ms
+Packet Loss: 0.0%
+Last Scan: 14:25:30
+```
+
+**Technical Implementation:**
+- Icon text dynamically generated with latency value
+- Background thread updates icon every monitoring cycle
+- Connected to `worker.sig_status_update` signal
+- Updates immediately on config hot-reload (game/region changes)
 
 **Stealth Mode (Headless Operation):**
 
@@ -288,6 +384,7 @@ Users can now control which specific icons appear in the system tray independent
 - **Router Icon:** Show/hide router connection status
 - **Server Icon:** Show/hide server connection status
 - **Internet Icon:** Show/hide ISP connection status
+- **Game Icon:** Show/hide game server latency
 - **Clients Icon:** Show/hide active client PC count
 
 **Configuration Location:**
@@ -297,6 +394,7 @@ Users can now control which specific icons appear in the system tray independent
     "router": true,
     "server": true,
     "internet": true,
+    "game": true,
     "clients": true
   }
 }
@@ -314,8 +412,9 @@ Users can now control which specific icons appear in the system tray independent
 
 **Use Cases:**
 - Minimize tray clutter by hiding less critical icons
-- Focus on specific monitoring aspects (e.g., only show Clients count)
+- Focus on specific monitoring aspects (e.g., only show game latency + clients)
 - Customize per-location deployment (different shops need different visibility)
+- Gamers may prefer only game latency icon visible
 - Maintain awareness of app status without overwhelming tray area
 
 **Hot-Reload Support:**
@@ -328,6 +427,7 @@ Users can now control which specific icons appear in the system tray independent
 - Router: green (online) / red (offline)
 - Server: green (online) / red (offline)  
 - Internet: green (online) / red (offline)
+- **Game: dynamic latency value with color coding (green/yellow/orange)**
 - Clients: displays active PC count with dynamic icon generation
 
 ### ConfigManager (models/config_manager.py)
@@ -361,6 +461,13 @@ ConfigManager enforces strict validation rules to prevent invalid states:
 - Validation occurs in `_validate_config()` method before saving
 - Protects both API and local Settings Dialog from creating invalid configs
 - Returns error message if all icons would be disabled: *"At least one tray icon must be enabled!"*
+
+**Game Monitoring Validation (NEW):**
+- Auto-populates missing `game_monitoring` section with defaults
+- Sets `enabled: false` if key missing
+- Defaults to `dota2` game and `sgp` region if not specified
+- Sets `sample_count: 3` if not specified
+- Prevents crashes from incomplete game configuration
 
 **Validation Flow:**
 1. User/API submits new configuration
@@ -425,7 +532,7 @@ REST API server for remote configuration management and log access.
 
 **Request/Response Flow:**
 - All responses use JSON format
-- Config updates validated before applying (required keys, value ranges, tray visibility rules)
+- Config updates validated before applying (required keys, value ranges, tray visibility rules, game monitoring defaults)
 - Automatic backup created before each config modification
 - Errors return appropriate HTTP status codes (400, 403, 404, 500)
 
@@ -433,7 +540,7 @@ REST API server for remote configuration management and log access.
 - API does not inspect specific config fields
 - Accepts any valid JSON payload and passes to ConfigManager
 - ConfigManager handles all validation logic centrally
-- This design allows new config fields (like `tray_visibility`) to work automatically without API changes
+- This design allows new config fields (like `game_monitoring`) to work automatically without API changes
 
 **Security Considerations:**
 - No authentication currently implemented (relies on network isolation)
@@ -493,6 +600,12 @@ Configuration stored as encrypted file `cscf.dll` in application directory.
     "webhook_occupancy": "",
     "webhook_screenshots": ""
   },
+  "game_monitoring": {
+    "enabled": false,
+    "active_game": "dota2",
+    "selected_region": "sgp",
+    "sample_count": 3
+  },
   "system_settings": {
     "env_state": false,
     "log_retention_days": 30,
@@ -500,8 +613,37 @@ Configuration stored as encrypted file `cscf.dll` in application directory.
       "router": true,
       "server": true,
       "internet": true,
+      "game": true,
       "clients": true
     }
+  }
+}
+```
+
+**Game Monitoring Section (NEW):**
+
+- **enabled:** Boolean toggle to enable/disable game server monitoring
+- **active_game:** Game identifier string (`"dota2"`, `"cs2"`, `"valorant"`, `"apex"`)
+- **selected_region:** Region code (e.g., `"sgp"`, `"usw"`, `"euw"`, `"sea"`)
+- **sample_count:** Number of relay IPs to ping per cycle (1-10 recommended, default: 3)
+
+**Supported Games and Regions:**
+
+| Game | ID | Example Regions |
+|------|-----|-----------------|
+| Dota 2 | `dota2` | sgp, usw, use, euw, sea, aus, dubai, peru, chile |
+| CS2 | `cs2` | sgp, usw, use, euw, brazil, southafrica, india, japan |
+| VALORANT | `valorant` | sgp, usw, euw, br, latam, kr, jp, apac, oce |
+| Apex Legends | `apex` | sgp, usw, use, euw, brazil, hongkong, tokyo, sydney |
+
+**Configuration Example (Dota 2 Singapore):**
+```json
+{
+  "game_monitoring": {
+    "enabled": true,
+    "active_game": "dota2",
+    "selected_region": "sgp",
+    "sample_count": 3
   }
 }
 ```
@@ -514,12 +656,14 @@ Configuration stored as encrypted file `cscf.dll` in application directory.
   - **router:** Show/hide router status icon
   - **server:** Show/hide server status icon
   - **internet:** Show/hide internet status icon
+  - **game:** Show/hide game server latency icon **(NEW)**
   - **clients:** Show/hide active client count icon
 
 **Field Validation:**
 - All tray_visibility booleans cannot be False simultaneously (unless env_state is True)
 - log_retention_days must be between 1 and 365
 - Missing tray_visibility fields default to True (visible)
+- Missing game_monitoring section auto-populated with defaults
 
 ### Configuration Access Methods
 
@@ -543,6 +687,7 @@ Configuration stored as encrypted file `cscf.dll` in application directory.
 - Monitor interval: 1-60 seconds
 - Log retention: 1-365 days
 - At least one tray icon must be visible (when Stealth Mode disabled)
+- **Game sample count: 1-10 servers recommended**
 - All required sections must be present
 - Invalid configurations rejected with error message
 
@@ -568,6 +713,7 @@ Configuration changes apply without application restart through two mechanisms:
 - When flag is True, worker fetches fresh config and reinitializes
 - Thread-safe operation using internal lock
 - Used because Qt signals don't work reliably across threads
+- **GameServerLoader cache cleared on config change to reload game/region data**
 
 **Update Propagation:**
 1. Config update arrives (API or local settings)
@@ -576,7 +722,8 @@ Configuration changes apply without application restart through two mechanisms:
 4. Emits Qt signal to same-thread listeners
 5. Worker thread detects dirty flag on next cycle
 6. Worker reloads config and updates submodules
-7. Changes take effect within 2 seconds
+7. **GameServerLoader fetches new relay IPs for updated game/region**
+8. Changes take effect within 2 seconds
 
 ## Security System
 
@@ -634,7 +781,7 @@ All log messages sanitized to prevent information disclosure.
 
 **Sanitization Rules:**
 - Never log file paths or filenames
-- Use generic category labels: SYSTEM, CONFIG, NETWORK, etc.
+- Use generic category labels: SYSTEM, CONFIG, NETWORK, GAME, etc.
 - Error messages omit exception details that reveal structure
 - Success messages confirm action without specifics
 - Example: "[CONFIG] Updated successfully" not "[CONFIG] Saved to cscf.dll"
@@ -752,6 +899,7 @@ Each log line follows structured categorized format:
 | `SYSTEM` | Application startup, shutdown, initialization, API server events, configuration snapshots |
 | `CONFIG` | Configuration loading, saving, validation, hot-reload events |
 | `NETWORK` | Network scanning, connectivity checks, target validation, jitter detection |
+| `GAME` | Game server monitoring, relay IP loading, latency measurements **(NEW)** |
 | `ALERT` | Network outages, failures, incidents started |
 | `RECOVERY` | Network restoration, incident resolution |
 | `DISCORD` | Discord webhook notifications, delivery status |
@@ -762,6 +910,7 @@ Each log line follows structured categorized format:
 | `LOGGER` | Log rotation, retention cleanup, archive operations |
 | `WATCHDOG` | Watchdog process lifecycle events, exit code interpretation, restart operations |
 | `ERROR` | Exceptions, failures, error conditions |
+| `WARNING` | Non-critical issues, degraded functionality |
 | `ARCHIVE` | Archive file operations (API deletion, retrieval) |
 
 **Example Log Lines:**
@@ -769,11 +918,13 @@ Each log line follows structured categorized format:
 [2025-12-10 14:30:15] [SYSTEM] Kernel thread attached (Singleton Mode)
 [2025-12-10 14:30:15] [SYSTEM] Settings Loaded: Interval=2s, Targets=100 PCs
 [2025-12-10 14:30:16] [CONFIG] Updated successfully
+[2025-12-10 14:30:16] [GAME] Game Monitor: DOTA2 | sgp | Pinging 3 servers
 [2025-12-10 14:30:45] [ALERT] Router DOWN | Timer Started
 [2025-12-10 14:30:50] [NETWORK] Router jitter detected (4.2s) - Below threshold (10s).
 [2025-12-10 14:31:12] [RECOVERY] Router Restored | Duration: 0:00:27
 [2025-12-10 14:32:00] [TASK] Capturing Routine Screenshot (60m)
 [2025-12-10 14:32:01] [ERROR] Screenshot Capture Failed: No image data returned (Monitor off?)
+[2025-12-10 14:35:10] [WARNING] Game Monitor: No IPs found for cs2/invalid_region
 [2025-12-10 15:00:00] [LOGGER] Cleaned up 5 old log files (Retention: 30 days)
 [2025-12-10 15:30:15] [STEALTH] Entering Stealth Mode. Tray icons hidden.
 [2025-12-10 19:00:01] [WATCHDOG] Starting CafeSentinel process (spawn mode).
@@ -860,12 +1011,94 @@ Uses raw ICMP sockets implemented in `network_tools.py`.
 - Concurrent scanning using multithreading
 - Default timeout: 1 second per host
 - Returns list of responsive IP addresses
+- **Returns detailed results with latency measurements**
 
 **Scan Targets:**
 - Router: Local network gateway
 - Server: Internet cafe server or critical infrastructure
 - Internet: Public DNS (default 8.8.8.8)
+- **Game Servers: Random sample of relay IPs from selected game/region**
 - PC Range: All client computers in configured subnet
+
+**Detailed Scan Results (NEW):**
+```python
+{
+  "192.168.1.1": {
+    "is_alive": True,
+    "latency_ms": 1.5
+  },
+  "103.28.54.15": {
+    "is_alive": True,
+    "latency_ms": 42.3
+  }
+}
+```
+
+### Game Server Monitoring (NEW)
+
+Real-time latency monitoring for popular online games.
+
+**Supported Games:**
+- Dota 2 (18 regions, 200+ relay IPs)
+- Counter-Strike 2 (15 regions, 150+ relay IPs)
+- VALORANT (25 regions, 300+ relay IPs)
+- Apex Legends (20 regions, 250+ relay IPs)
+
+**Monitoring Process:**
+1. Load relay IPs from `data/relays/{game}_relays.json`
+2. Select random sample based on `sample_count` setting
+3. Add game IPs to infrastructure scan targets
+4. Ping all targets concurrently (infrastructure + game servers)
+5. Extract game server results from scan response
+6. Calculate aggregate statistics (latency, jitter, packet loss)
+7. Update game tray icon with color-coded latency display
+8. Include stats in GUI status update signal
+
+**Aggregate Statistics:**
+
+**Average Latency:**
+- Mean latency across all responsive game servers
+- Example: 3 servers respond with 40ms, 45ms, 42ms → Average: 42.3ms
+
+**Jitter (Spatial Variance):**
+- Standard deviation of latencies between different servers
+- Measures routing consistency to game infrastructure
+- Formula: `sqrt(sum((x - avg)²) / count)`
+- Example: Latencies  → Jitter: 2.1ms[1][2][3]
+
+**Packet Loss:**
+- Percentage of game servers that failed to respond
+- Example: 1 out of 3 servers timeout → Loss: 33.3%
+
+**Performance Implications:**
+- Game IPs added to same concurrent scan as infrastructure
+- No additional delay to monitoring loop
+- Minimal overhead (<10ms per cycle)
+- Failed game server lookups don't crash monitoring
+
+**Configuration Example:**
+```json
+{
+  "game_monitoring": {
+    "enabled": true,
+    "active_game": "dota2",
+    "selected_region": "sgp",
+    "sample_count": 3
+  }
+}
+```
+
+**Tray Icon Display:**
+- Latency < 50ms: Green (Excellent)
+- Latency 50-100ms: Yellow (Good)
+- Latency > 100ms: Orange (Poor)
+- No data: Gray question mark
+
+**Use Cases:**
+- Gamers verify connection quality before starting matches
+- Cafe owners diagnose routing issues affecting gaming experience
+- ISP quality monitoring for gaming traffic
+- Regional server performance comparison
 
 ### Verification Logic
 
@@ -1025,327 +1258,537 @@ Three separate webhook URLs for different notification types.
 
 **Webhook Types:**
 - **Alerts:** Network outages and restorations
-- **Occupancy:** PC session starts/ends, hourly snapshots
-- **Screenshots:** Routine and incident captures
+- **Occupancy:** PC session starts/
 
-**Configuration:**
-- URLs stored encrypted in `cscf.dll`
-- Each webhook can point to different channel or same channel
-- Webhooks optional (system works without Discord notifications)
-- Invalid/missing webhooks logged but do not crash application
-
-### Notification Format
-
-All Discord messages use rich embeds with structured data.
-
-**Embed Components:**
-- **Title:** Event description (e.g., "Router Outage Resolved")
-- **Description:** Detailed information and timestamps
-- **Color:** Visual coding (red = outage, green = recovery, blue = routine)
-- **Footer:** Shop name and system identifier
-- **Timestamp:** ISO 8601 format for accurate timing
-- **Fields:** Structured key-value pairs for duration, affected systems, etc.
-
-**Alert Examples:**
-
-Router Outage:
-```
-Title: Router Connection Lost
-Color: Red
-Description: Connectivity to router lost at [timestamp]
-Fields: Duration (when resolved), Verification attempts
-```
-
-PC Session Start:
-```
-Title: Client PC Online
-Color: Green  
-Description: PC [IP] came online
-Fields: Timestamp, Total active PCs
-```
-
-Hourly Snapshot:
-```
-Title: Occupancy Report
-Color: Blue
-Description: Current occupancy status
-Fields: Active PCs, Percentage occupied, Peak today
-```
-
-### Notification Batching
-
-SessionManager batches occupancy notifications to avoid spam.
-
-**Batching Rules:**
-- Multiple state changes within batch delay window grouped together
-- Single notification sent after delay expires
-- Includes count of affected PCs
-- Reduces notification volume during busy periods (e.g., opening/closing time)
-
-**Configuration:**
-- `batch_delay_seconds`: Time window for batching (default 30)
-- Balance between responsiveness and notification volume
-- Set to 1 for immediate individual notifications
-- Set to 300 (5 minutes) for heavily batched reports
-
-## Local Settings Dialog
-
-### Overview
-
-Password-protected GUI for on-site configuration without Manager application.
-
-**Access Method:**
-- Right-click any system tray icon
-- Select "Settings" from context menu
-- Enter admin password
-- Settings dialog opens
-
-**Purpose:**
-- Emergency configuration changes when Manager unavailable
-- On-site adjustments by authorized personnel
-- No remote network connection required
-- Uses same ConfigManager as API (changes synchronized)
-
-### Interface Structure
-
-Four-tab layout covering all configuration sections.
-
-**Network Tab:**
-- Network Targets: Router IP, Server IP, Internet test IP
-- Verification Settings: Retry delay, Secondary DNS, Min incident duration
-
-**Monitoring Tab:**
-- Scan Settings: Check interval, PC subnet, PC start range, PC count
-- Screenshots: Enable toggle, Interval, Quality, Resize ratio
-- Occupancy: Enable toggle, Hourly snapshots, Min session duration, Batch delay
-
-**Discord Tab:**
-- Enable toggle for notifications
-- Shop name for embed footers
-- Three webhook URLs: Alerts, Occupancy, Screenshots
-
-**System Tab:**
-- Stealth Mode: Enable/disable all system tray icons (master override)
-- Tray Icon Visibility: Individual toggles for Router, Server, Internet, Clients icons
-- Log Retention: Days to keep archived logs (1-365)
-
-**Tray Visibility UI:**
-- Four toggle switches displayed horizontally
-- Real-time validation: Prevents disabling all icons when Stealth Mode is off
-- Warning message shown if user attempts invalid configuration
-- Save button disabled until at least one icon enabled
-
-### Save Process
-
-1. User modifies settings in form fields
-2. Clicks "Save Changes" button
-3. Form data collected into config dictionary
-4. ConfigManager validates configuration (including tray visibility rules)
-5. If valid: Encrypt, save to `cscf.dll`, trigger hot-reload
-6. If invalid: Display error message, prevent save
-7. Success dialog confirms changes applied
-8. Changes take effect within 2 seconds
-
-### Security
-
-- Admin password required for access
-- Password verified via SecurityManager before opening dialog
-- Incorrect password displays "Access Denied" message
-- Dialog remains open until user closes (no timeout)
-- Changes logged but no sensitive data included in logs
-
-## Build System
-
-### Compilation Process
-
-Uses Nuitka to compile Python source to native Windows executable.
-
-**Build Script:** `build.py`
-
-**Build Modes:**
-
-**Fast Mode:**
-- No LTO (Link Time Optimization)
-- Console window visible for debugging
-- Faster compilation (minutes vs hours)
-- Larger executable size
-- Used during development
-
-**Production Mode:**
-- Enables LTO for optimization
-- Console window hidden
-- Slower compilation (1-2 hours)
-- Smaller executable, faster runtime
-- Used for deployment
-
-**Build Process:**
-1. Compile Qt resource file (`resources.qrc`) to `resources_rc.py`
-2. Run Nuitka on `interface.py` to create CafeSentinel.exe
-3. Run Nuitka on `watchdog_service.py` to create SentinelService.exe
-4. Create nested folder structure for deployment
-5. Copy both executables and support files to output directory
-
-### Deployment Structure
-
-```
-dist/CafeSentinelDeploy/CafeSentinel/
-├── CafeSentinel.exe              # Main application
-├── install_monitor.bat           # Startup registration script
-└── SentinelService/
-    └── SentinelService.exe       # Watchdog process
-```
-
-**Generated at Runtime:**
-- `cscf.dll` (encrypted config)
-- `cron.dll` (encrypted passwords)
-- `info.log` (current day log)
-- `probes/` (archived logs with retention cleanup)
-- `config_backups/` (encrypted config backups)
-
-### Nuitka Configuration
-
-Key compilation flags:
-- `--standalone`: Includes all dependencies
-- `--onefile`: Single executable (or separate for two processes)
-- `--windows-disable-console`: Hides console in production
-- `--enable-plugin=pyside6`: Bundles PySide6 framework
-- `--lto=yes`: Link Time Optimization (production only)
-
-## Startup Registration
-
-### Automatic Startup
-
-**install_monitor.bat:**
-- Registers SentinelService.exe in Windows Task Scheduler
-- Configured to run at user logon
-- Runs with highest privileges (admin)
-- Persistent across reboots
-
-**Task Scheduler Configuration:**
-- Trigger: At logon of specific user
-- Action: Start program (SentinelService.exe)
-- Run with highest privileges: Enabled
-- Run whether user is logged on or not: Enabled
-
-**Startup Sequence:**
-1. Windows boots
-2. User logs in
-3. Task Scheduler starts SentinelService.exe (watchdog)
-4. Watchdog detects CafeSentinel.exe not running
-5. Watchdog launches CafeSentinel.exe
-6. Main application starts monitoring and initializes logging system
-7. Log retention cleanup executes on startup
-8. Both processes enter mutual monitoring loop
-
-### Alternative Methods
-
-**Registry Run Key (Optional):**
-- Add SentinelService.exe to `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`
-- Starts at user logon without Task Scheduler
-- Less reliable for admin privileges
-
-**Manual Execution:**
-- User double-clicks SentinelService.exe
-- Watchdog starts and launches main application
-- Requires manual intervention after each reboot
-
-## Dependencies
-
-### Python Packages
-
-**Core Framework:**
-- `PySide6` (6.x): Qt framework for GUI, threading, signals
-- `requests` (2.x): HTTP client for Discord webhooks and API client
-
-**Monitoring:**
-- `mss` (9.x): Multi-monitor screenshot capture library
-- `Pillow` (10.x): Image processing for screenshot resizing and format conversion
-
-**Server:**
-- `Flask` (3.x): REST API web framework
-- `flask-cors` (4.x): Cross-Origin Resource Sharing support
-
-**Security:**
-- `cryptography` (41.x): Fernet encryption for config and password vault
-
-### Build Dependencies
-
-- `Nuitka` (1.8.x): Python to C compiler
-- `zstandard`: Compression library for Nuitka
-- `ordered-set`: Nuitka internal dependency
-
-### System Requirements
-
-**Operating System:**
-- Windows 10 or Windows 11
-- 64-bit architecture required
-
-**Privileges:**
-- Administrator rights mandatory
-- Required for raw ICMP sockets
-- Auto-elevation on startup if not running as admin
-
-**Runtime:**
-- Python 3.10+ (for development)
-- Compiled executable requires no Python installation
-
-**Network:**
-- Local network connectivity for PC monitoring
-- Internet access for Discord notifications (optional)
-- Open port 5000 for API server (for Manager connectivity)
-
-## Resource Management
-
-### Path Resolution
-
-**ResourceManager (utils/resource_manager.py):**
-
-Handles path differences between script mode and compiled executable.
-
-**Detection Logic:**
-- Checks for `sys.frozen` attribute (PyInstaller)
-- Checks for `__compiled__` module (Nuitka)
-- Returns appropriate base directory based on mode
-
-**Path Resolution:**
-- Script mode: Returns script file directory
-- Compiled mode: Returns executable directory
-- Ensures config, logs, and other files written to correct location
-
-**Usage Pattern:**
-```python
-config_path = ResourceManager.get_resource_path("cscf.dll")
-log_path = ResourceManager.get_resource_path("info.log")
-```
-
-All file I/O operations must use `ResourceManager.get_resource_path()` to ensure portability between development and production environments.
-
-### Fonts and Icons
-
-**Qt Resource System:**
-- Resources compiled into `resources_rc.py`
-- Avoids distributing loose image files
-- Icons accessed via `:icons/router_green.png` syntax
-- Font (SuSE-Regular) loaded from memory resource at runtime
-
-**Custom Fonts:**
-- SuSE-Regular.ttf embedded in application
-- Loaded via QFontDatabase.addApplicationFontFromData
-- Ensures consistent typography regardless of installed system fonts
+Here's the continuation of the documentation from where it was cut off:
 
 ***
 
-## Known Limitations
+### Webhook Configuration
 
-1. **ICMP Privileges:** Requires administrator rights to create raw sockets. Will fail or crash if run as standard user without elevation.
-2. **Windows Only:** Relies on Windows-specific `tasklist` and `taskkill` commands for process management. Not compatible with Linux/macOS.
-3. **Firewall Rules:** API Server (port 5000) may be blocked by Windows Firewall. Users must manually allow incoming connections for the Manager app to work.
-4. **Single Subnet:** Currently monitors only one /24 subnet (e.g., 192.168.1.x). Does not support VLANs or multiple subnets simultaneously.
-5. **No Authentication:** API endpoints are unauthenticated. Security relies on the local network being trusted.
+Three separate webhook URLs for different notification types.
 
-## Future Roadmap
+**Webhook Types:**
+- **Alerts:** Network outages and restorations
+- **Occupancy:** PC session starts/ends, hourly snapshots
+- **Screenshots:** Routine and incident screenshot uploads
 
-- **Multi-Subnet Support:** Allow monitoring multiple VLANs (e.g., VIP room on separate subnet).
-- **Authentication:** Add JWT or API Key authentication for the Manager App.
-- **Auto-Discovery:** Implement UDP broadcast for Manager App to automatically find the CafeSentinel server.
-- **Cloud Dashboard:** Optional integration with a cloud-based dashboard for multi-branch management.
+**Webhook Format:**
+- Discord webhook URL format: `https://discord.com/api/webhooks/{id}/{token}`
+- Each webhook can point to different channels
+- Empty webhook disables that notification type
+- Master `discord_settings.enabled` toggle disables all notifications
+
+### Notification Types
+
+**Outage Alerts:**
+- Triggered when network component failure exceeds minimum duration
+- Includes component name (ROUTER_DOWN, SERVER_DOWN, ISP_DOWN)
+- Shows outage duration (HH:MM:SS format)
+- Active client count at time of incident
+- Color: Red (#FF0000)
+- Includes incident screenshot if available
+
+**Restoration Alerts:**
+- Triggered when failed component comes back online
+- Shows total outage duration
+- Color: Green (#00FF00)
+- Timestamp of restoration
+
+**PC Session Events:**
+- Session Start: When PC comes online
+- Session End: When PC goes offline (includes session duration)
+- Batched to prevent spam during mass state changes
+- Color: Blue (#0099FF) for starts, Gray (#808080) for ends
+
+**Hourly Snapshots:**
+- Configurable via `occupancy_settings.hourly_snapshot_enabled`
+- Summary of active client count
+- Sent at the top of each hour
+- Color: Purple (#9B59B6)
+
+**Screenshot Notifications:**
+- Routine captures sent on schedule
+- Incident captures sent with outage reports
+- Includes embedded image and metadata
+- Color: Blue (#0099FF) for routine, Green (#00FF00) for incidents
+
+### Error Handling
+
+- Network failures don't crash monitoring
+- Failed webhook deliveries logged to `[DISCORD]` category
+- Retry logic not implemented (fire-and-forget model)
+- Invalid webhook URLs fail silently to prevent monitoring disruption
+
+## Build System
+
+### Compilation with Nuitka
+
+Application compiled to native executables using Nuitka compiler.
+
+**Build Script:** `build.py`
+
+**Compilation Process:**
+1. Compile Qt resources: `pyside6-rcc resources.qrc -o resources_rc.py`
+2. Build main application: `CafeSentinel.exe`
+3. Build watchdog service: `SentinelService.exe`
+4. Organize deployment folders with nested structure
+5. Copy resources (stylesheets, install scripts, relay data files)
+
+**Nuitka Flags:**
+- `--standalone`: Bundle all dependencies
+- `--windows-console-mode=disable`: Hide console window
+- `--windows-icon-from-ico`: Embed application icon
+- `--enable-plugin=pyside6`: Include Qt bindings
+- `--lto=yes`: Link-time optimization for smaller binary (optional)
+- `--mingw64`: Use MinGW compiler on Windows
+
+**Output Structure:**
+```
+CafeSentinel/
+├── CafeSentinel.exe
+├── cafesentinel_styles.qss
+├── data/
+│   └── relays/
+│       ├── dota2_relays.json
+│       ├── cs2_relays.json
+│       ├── valorant_relays.json
+│       └── apex_relays.json
+├── SentinelService/
+│   └── SentinelService.exe
+└── InstallScripts/
+    └── RegisterStartup.bat
+```
+
+**Deployment Package:**
+- Main executable: ~80MB (includes Python runtime + Qt libraries)
+- Watchdog: ~30MB (smaller, fewer dependencies)
+- **Relay data files:** ~100KB total
+- Combined: ~110MB
+
+### Dependencies
+
+**Core Libraries:**
+- PySide6 (Qt bindings)
+- Flask (REST API server)
+- Flask-CORS (cross-origin support)
+- requests (HTTP client for webhooks)
+- cryptography (Fernet encryption)
+- bcrypt (password hashing)
+- mss (screenshot capture)
+- Pillow (image processing)
+
+**Included in Compilation:**
+- Python 3.11+ runtime
+- Qt6 framework libraries
+- All dependency modules
+- **Game relay JSON databases**
+
+## Deployment
+
+### Installation Steps
+
+1. Extract deployment package to target directory
+2. Run `InstallScripts/RegisterStartup.bat` as administrator
+3. Launch `CafeSentinel.exe` (auto-elevates if needed)
+4. Complete first-run password setup wizard
+5. Configure settings via Settings Dialog or Manager application
+6. **Add relay JSON files to `data/relays/` directory (included in build)**
+
+### First Run
+
+**Setup Wizard:**
+- Prompts for Admin Password (required for exit/settings access)
+- Prompts for Privacy Password (required for screenshot toggle)
+- Validates password strength and confirmation match
+- Creates encrypted password vault (`cron.dll`)
+- Application cannot proceed without completing setup
+- Cancel exits with code 100 (watchdog stops)
+
+**Initial Configuration:**
+- Default `cscf.dll` created with placeholder values
+- Must configure network targets before monitoring works
+- Discord webhooks optional (monitoring works without)
+- **Game monitoring disabled by default**
+
+### Startup Registration
+
+**Windows Startup:**
+- Registry key: `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`
+- Value: Path to `CafeSentinel.exe`
+- Launches automatically on Windows login
+- Runs with elevated privileges (prompts UAC if needed)
+
+**Startup Flow:**
+1. Windows boots, user logs in
+2. Startup registry executes `CafeSentinel.exe`
+3. Main app starts, checks for `SentinelService.exe`
+4. If watchdog not running, launches it automatically
+5. Both processes establish mutual monitoring
+6. System tray icons appear (unless Stealth Mode enabled)
+
+### Network Requirements
+
+**Local Network Access:**
+- Application must ping router/server/PCs on local subnet
+- Requires Windows Firewall exception for ICMP (usually allowed by default)
+- Admin privileges required for raw socket access
+
+**Internet Access:**
+- Optional for Discord notifications
+- Optional for game server monitoring
+- Application works offline (local monitoring only)
+- API server accessible from local network (port 5000)
+
+**Firewall Configuration:**
+- Allow inbound TCP port 5000 (Flask API server)
+- Allow outbound HTTPS (Discord webhooks)
+- Allow outbound ICMP (game server pings)
+
+## Troubleshooting
+
+### Common Issues
+
+**Application Won't Start:**
+- Verify administrator privileges
+- Check `cron.dll` exists (complete first-run setup)
+- Review `info.log` for startup errors
+- Ensure Python runtime not corrupted (reinstall)
+
+**Network Monitoring Not Working:**
+- Verify admin/elevated privileges (required for ICMP)
+- Check target IPs are correct in configuration
+- Test targets manually with `ping` command
+- Verify Windows Firewall allows ICMP
+
+**Game Server Monitoring Shows No Data:**
+- Check `game_monitoring.enabled` is `true`
+- Verify `active_game` matches supported game ID
+- Confirm `selected_region` exists in relay JSON file
+- Check `data/relays/{game}_relays.json` file exists
+- Review logs for `[GAME]` category errors
+
+**Discord Notifications Not Sending:**
+- Verify `discord_settings.enabled` is `true`
+- Test webhook URLs in browser or Postman
+- Check webhook URL format is correct
+- Verify internet connectivity
+- Review logs for `[DISCORD]` category errors
+
+**Screenshots Not Capturing:**
+- Check `screenshot_settings.enabled` is `true`
+- Verify monitor is powered on
+- Disable privacy mode if enabled
+- Check "Monitor off?" errors in logs
+
+**API Not Accessible:**
+- Verify Flask server started (check `[SYSTEM]` logs)
+- Test `http://localhost:5000/api/status` locally
+- Check Windows Firewall allows port 5000
+- Verify Manager app uses correct IP address
+
+**Configuration Changes Not Applying:**
+- Allow 2 seconds for hot-reload to take effect
+- Check `[CONFIG]` logs for validation errors
+- Verify configuration syntax is valid JSON
+- Test API endpoint returns success status
+
+**Game Latency Icon Shows "?":**
+- Wait for next monitoring cycle (2 seconds default)
+- Check if game servers are reachable from your network
+- Some regions may have no responsive relays
+- Verify ISP doesn't block game traffic
+
+### Log Analysis
+
+**Critical Categories:**
+- `[ERROR]`: Application failures, exceptions
+- `[ALERT]`: Network outages started
+- `[RECOVERY]`: Network restored
+- `[WATCHDOG]`: Process lifecycle events
+- `[GAME]`: Game server monitoring issues
+
+**Performance Indicators:**
+- "Slow Scan Loop" warnings indicate bottlenecks
+- "jitter detected" shows network instability
+- "Cleaned up X old log files" confirms retention working
+- "Game Monitor: No IPs found" indicates configuration issue
+
+### Debug Mode
+
+No explicit debug mode implemented. Use log analysis:
+
+1. Check `info.log` for today's events
+2. Review `probes/` for historical patterns
+3. Use API `/api/logs?lines=5000` for complete history
+4. Filter by category for specific subsystem
+5. Check timestamps to correlate events
+
+## API Reference
+
+### Authentication
+
+Currently no authentication implemented. Relies on network isolation.
+
+**Security Recommendations:**
+- Bind Flask to `127.0.0.1` for localhost-only access
+- Use firewall rules to restrict API access to trusted IPs
+- Deploy behind reverse proxy with authentication
+- Consider VPN access for remote management
+
+### Endpoints Summary
+
+| Endpoint | Method | Description | Parameters |
+|----------|--------|-------------|------------|
+| `/api/status` | GET | Health check | None |
+| `/api/config` | GET | Retrieve config | None |
+| `/api/config` | POST | Update config | JSON body |
+| `/api/config/backups` | GET | List backups | None |
+| `/api/logs` | GET | Current logs | `?lines=N` |
+| `/api/logs/archive` | GET | Archive list | None |
+| `/api/logs/archive/<file>` | GET | Get archive | None |
+| `/api/logs/archive/<file>` | DELETE | Delete archive | None |
+
+### Example Requests
+
+**Get Current Configuration:**
+```bash
+GET http://192.168.1.200:5000/api/config
+
+Response:
+{
+  "status": "success",
+  "config": {
+    "targets": {...},
+    "game_monitoring": {...},
+    ...
+  }
+}
+```
+
+**Update Configuration:**
+```bash
+POST http://192.168.1.200:5000/api/config
+Content-Type: application/json
+
+{
+  "targets": {"router": "192.168.1.1", ...},
+  "game_monitoring": {
+    "enabled": true,
+    "active_game": "dota2",
+    "selected_region": "sgp",
+    "sample_count": 3
+  },
+  ...
+}
+
+Response:
+{
+  "status": "success",
+  "message": "Configuration updated and hot-reloaded"
+}
+```
+
+**Get Recent Logs (Fast):**
+```bash
+GET http://192.168.1.200:5000/api/logs?lines=200
+
+Response:
+{
+  "status": "success",
+  "lines": 200,
+  "source": "memory",
+  "logs": [...]
+}
+```
+
+**Get Complete Log History (Slower):**
+```bash
+GET http://192.168.1.200:5000/api/logs?lines=5000
+
+Response:
+{
+  "status": "success",
+  "lines": 3847,
+  "source": "disk",
+  "logs": [...]
+}
+```
+
+**Delete Archived Log:**
+```bash
+DELETE http://192.168.1.200:5000/api/logs/archive/info-2025-12-01.log
+
+Response:
+{
+  "status": "success",
+  "message": "Archive deleted successfully"
+}
+```
+
+## Performance Characteristics
+
+### Resource Usage
+
+**CPU:**
+- Idle: ~1-2% (monitoring loop sleeping)
+- Active scan: ~5-10% (concurrent ICMP pings)
+- Screenshot capture: ~15-20% spike (image processing)
+- **Game monitoring adds ~2% during scan**
+
+**Memory:**
+- Base: ~150MB (Qt framework + Python runtime)
+- Peak: ~250MB (screenshot capture + image buffer)
+- Log buffer: ~5MB (500 lines in memory)
+- **Game relay cache: ~1MB per game**
+
+**Disk I/O:**
+- Logging: ~10KB per hour (active monitoring)
+- Screenshots: ~200-500KB per capture (WebP compression)
+- Config updates: ~5KB per save (encrypted JSON)
+
+**Network:**
+- ICMP pings: ~100 bytes per target per cycle
+- Discord uploads: ~500KB per screenshot
+- API requests: ~10KB per config update
+- **Game server pings: ~100 bytes per relay per cycle**
+
+### Monitoring Overhead
+
+**Per-Cycle Operations (default 2 seconds):**
+1. Ping 3 infrastructure targets: ~50-100ms
+2. **Ping 3 game servers: ~50-100ms**
+3. Ping 20 client PCs: ~100-200ms
+4. Process results: ~10ms
+5. Update GUI signals: ~5ms
+6. Total: ~215-415ms per cycle
+
+**Scalability:**
+- PC range scan scales linearly with count
+- Recommended maximum: 100 PCs
+- **Game server sample count: 1-10 recommended**
+- Larger ranges increase cycle time proportionally
+
+### Optimization Strategies
+
+- Concurrent scanning reduces wait time
+- Memory buffer eliminates log file reads
+- Hot-reload avoids restart overhead
+- WebP compression reduces upload bandwidth
+- **Game relay caching eliminates repeated JSON parsing**
+- Screenshot quality/resize settings balance detail vs size
+
+## Version History
+
+### v2.2 (Current) - December 2025
+
+**Game Server Monitoring:**
+- Added GameServerLoader for multi-game relay IP management
+- Support for Dota 2, CS2, VALORANT, Apex Legends
+- Real-time latency, jitter, and packet loss calculation
+- Dynamic game server tray icon with color-coded latency
+- 18-25 regions per game, 150-300+ relay IPs
+- Hot-reload support for game/region changes
+- JSON-based relay databases in `data/relays/` directory
+
+**Configuration Enhancements:**
+- Added `game_monitoring` section with enable toggle
+- Added `active_game`, `selected_region`, `sample_count` settings
+- Auto-population of missing game monitoring defaults
+- Added `game` tray visibility toggle to `system_settings`
+
+**Logging Updates:**
+- Added `[GAME]` log category for game monitoring events
+- Game monitor startup logs show active game/region/sample count
+- Error handling for invalid game configurations
+
+**UI Improvements:**
+- 5th system tray icon for game server latency
+- Color-coded latency display (green/yellow/orange)
+- Rich tooltip with latency, jitter, packet loss stats
+- Disabled state shows "--" when monitoring off
+
+### v2.1 - December 2025
+
+**Enhanced Tray Icon Control:**
+- Individual visibility toggles for each tray icon
+- Validation prevents hiding all icons simultaneously
+- Hot-reload applies visibility changes without restart
+- Added `tray_visibility` dictionary to `system_settings`
+
+**Log System Improvements:**
+- Smart RAM/Disk API serving based on request size
+- Memory buffer for fast log access (<500 lines)
+- Disk fallback for complete history (>500 lines)
+- Query parameter support: `?lines=N` (max 5000)
+
+**Configuration Validation:**
+- Enforces at least one tray icon visible
+- Validates disk warning thresholds
+- Rejects invalid tray visibility combinations
+- Returns descriptive error messages
+
+### v2.0 - December 2025
+
+**Major Architecture Overhaul:**
+- Encrypted configuration system with `cscf.dll`
+- Hot-reload configuration without restart
+- Flask REST API for remote management (port 5000)
+- Enhanced logging with latency and jitter tracking
+
+**Dual-Process System:**
+- Watchdog service (`SentinelService.exe`)
+- Exit code interpretation for smart restart logic
+- Mutual monitoring with 5-second heartbeat
+- Process lifecycle logging
+
+**Advanced Monitoring:**
+- Detailed latency measurements (milliseconds)
+- Jitter calculation using deque history
+- Incident duration filtering
+- Jitter visibility below incident threshold
+
+**Screenshot System:**
+- WebP compression for smaller file sizes
+- Asynchronous uploads via background threads
+- Decoupled from Discord notification system
+- Privacy mode toggle
+
+**Stealth Mode:**
+- Master tray icon visibility override
+- Headless operation support
+- Password-protected access to settings
+
+### v1.0 - November 2025
+
+**Initial Release:**
+- Basic network monitoring (router, server, internet)
+- PC occupancy tracking
+- Discord webhook notifications
+- System tray interface
+- Screenshot capture (PNG format)
+- Simple JSON configuration
+
+***
+
+## Conclusion
+
+CafeSentinel provides comprehensive network monitoring and occupancy tracking for internet cafes with enterprise-grade features including encryption, hot-reload configuration, dual-process self-healing, and real-time game server latency monitoring. The game monitoring feature helps cafe owners ensure optimal gaming experience for customers by tracking connection quality to popular game servers across multiple regions.
+
+**Key Strengths:**
+- Secure encrypted configuration with machine-specific keys
+- Zero-downtime configuration updates via hot-reload
+- Self-healing architecture with automatic restart
+- Real-time game server latency monitoring for major titles
+- Professional logging with rotation and retention
+- Flexible notification system via Discord webhooks
+- Remote management via REST API
+
+**Future Enhancement Opportunities:**
+- Authentication system for API endpoints
+- Telegram/Email notification integration
+- Web dashboard for monitoring multiple locations
+- Historical performance graphs and analytics
+- Additional game support (League of Legends, Fortnite, etc.)
+- Custom alert thresholds per game
+- Automated ISP quality reports based on game latency

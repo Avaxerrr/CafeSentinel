@@ -2,6 +2,7 @@ import json
 import time
 import os
 import threading
+from collections import deque
 from datetime import datetime
 from PySide6.QtCore import QObject, Signal, Slot
 
@@ -12,6 +13,7 @@ from models.screen_capture import ScreenCapture
 from models.app_logger import AppLogger
 from models.session_manager import SessionManager
 from models.config_manager import ConfigManager
+from models.game_server_loader import GameServerLoader
 
 
 class SentinelWorker(QObject):
@@ -42,6 +44,13 @@ class SentinelWorker(QObject):
         self.server_down_start = None
         self.isp_down_start = None
 
+        # Latency History for Jitter Calculation
+        self.latency_history = {
+            "router": deque(maxlen=20),
+            "server": deque(maxlen=20),
+            "internet": deque(maxlen=20)
+        }
+
         # Submodules
         self.notifier = DiscordNotifier(self.config)
         self.camera = ScreenCapture(self.config)
@@ -67,6 +76,9 @@ class SentinelWorker(QObject):
         self._update_settings()
         self.pc_list = self.generate_pc_list()
 
+        # Clear game cache on config change (in case game/region changed)
+        GameServerLoader.clear_cache()
+
         AppLogger.log("Hot Reload Complete.", category="CONFIG")
 
     def _update_settings(self):
@@ -74,7 +86,7 @@ class SentinelWorker(QObject):
         # Screenshot
         ss_settings = self.config.get('screenshot_settings', {})
         self.screenshot_interval = ss_settings.get('interval_minutes', 60)
-        self.screenshot_enabled = ss_settings.get('enabled', True)  # <--- NEW CHECK
+        self.screenshot_enabled = ss_settings.get('enabled', True)
 
         # Verification
         verify = self.config.get('verification_settings', {})
@@ -238,13 +250,57 @@ class SentinelWorker(QObject):
                     time.sleep(5)
                     continue
 
-                # 2. Infrastructure Scan
-                infra_status = NetworkTools.scan_hosts([router_ip, server_ip, internet_ip])
-                router_ok = router_ip in infra_status
-                server_ok = server_ip in infra_status
-                internet_raw_ok = internet_ip in infra_status
+                # 2. Prepare Scan List
+                targets_to_scan = [router_ip, server_ip, internet_ip]
 
-                # 3. Verification
+                # --- NEW: Game Server Monitoring ---
+                game_ips = []
+                game_config = self.config.get("game_monitoring", {})
+
+                if game_config.get("enabled", False):
+                    game_id = game_config.get("active_game", "dota2")
+                    region = game_config.get("selected_region", "sgp")
+                    sample_count = game_config.get("sample_count", 3)
+
+                    try:
+                        game_ips = GameServerLoader.get_region_ips(game_id, region, count=sample_count)
+
+                        if game_ips:
+                            targets_to_scan.extend(game_ips)
+                            AppLogger.log(
+                                f"Game Monitor: {game_id.upper()} | {region} | Pinging {len(game_ips)} servers",
+                                category="GAME"
+                            )
+                        else:
+                            AppLogger.log(
+                                f"Game Monitor: No IPs found for {game_id}/{region}",
+                                category="WARNING"
+                            )
+                    except Exception as e:
+                        AppLogger.log(f"Game Monitor Error: {e}", category="ERROR")
+                # -------------------------------------
+
+                # 3. Infrastructure Scan (DETAILED)
+                infra_results = NetworkTools.scan_hosts_detailed(targets_to_scan)
+
+                # Extract infrastructure data
+                router_data = infra_results.get(router_ip, {'is_alive': False, 'latency_ms': None})
+                server_data = infra_results.get(server_ip, {'is_alive': False, 'latency_ms': None})
+                internet_data = infra_results.get(internet_ip, {'is_alive': False, 'latency_ms': None})
+
+                router_ok = router_data['is_alive']
+                server_ok = server_data['is_alive']
+                internet_raw_ok = internet_data['is_alive']
+
+                # Store latency in history (Only if online)
+                if router_ok and router_data['latency_ms'] is not None:
+                    self.latency_history["router"].append(router_data['latency_ms'])
+                if server_ok and server_data['latency_ms'] is not None:
+                    self.latency_history["server"].append(server_data['latency_ms'])
+                if internet_raw_ok and internet_data['latency_ms'] is not None:
+                    self.latency_history["internet"].append(internet_data['latency_ms'])
+
+                # 4. Verification
                 if not router_ok:
                     if not self._verify_component(router_ip, "ROUTER"):
                         router_ok = True
@@ -266,7 +322,40 @@ class SentinelWorker(QObject):
                     else:
                         internet_ok = True
 
-                # 4. Client Scan
+                # --- NEW: Process Game Server Results ---
+                game_latency = None
+                game_jitter = None
+                game_loss = None
+
+                if game_ips:
+                    game_latencies = []
+                    alive_count = 0
+
+                    for ip in game_ips:
+                        data = infra_results.get(ip, {})
+                        if data.get('is_alive'):
+                            alive_count += 1
+                            lat = data.get('latency_ms')
+                            if lat is not None:
+                                game_latencies.append(lat)
+
+                    # Calculate average latency
+                    if game_latencies:
+                        game_latency = round(sum(game_latencies) / len(game_latencies), 1)
+
+                        # Calculate jitter (spatial variance across samples)
+                        if len(game_latencies) > 1:
+                            avg = game_latency
+                            variance = sum((x - avg) ** 2 for x in game_latencies) / len(game_latencies)
+                            game_jitter = round(variance ** 0.5, 1)
+
+                    # Calculate packet loss
+                    total_samples = len(game_ips)
+                    game_loss = round(((total_samples - alive_count) / total_samples) * 100,
+                                      1) if total_samples > 0 else 0
+                # -------------------------------------
+
+                # 5. Client Scan
                 if router_ok:
                     online_clients = NetworkTools.scan_hosts(self.pc_list)
                     self.current_client_count = len(online_clients)
@@ -284,22 +373,41 @@ class SentinelWorker(QObject):
                     # Router Down = Freeze Client State
                     pass
 
-                # 5. Incident Logic
+                # 6. Incident Logic
                 self.router_down_start = self._process_component("ROUTER", router_ok, self.router_down_start)
                 self.server_down_start = self._process_component("SERVER", server_ok, self.server_down_start)
                 if router_ok:
                     self.isp_down_start = self._process_component("ISP", internet_ok, self.isp_down_start)
 
-                # 6. Update GUI
+                # 7. Update GUI WITH LATENCY & GAME DATA
+                # Calculate Jitter
+                router_jitter = NetworkTools.calculate_jitter(self.latency_history["router"])
+                server_jitter = NetworkTools.calculate_jitter(self.latency_history["server"])
+                internet_jitter = NetworkTools.calculate_jitter(self.latency_history["internet"])
+
                 status_dict = {
                     "timestamp": timestamp,
                     "router": router_ok,
                     "server": server_ok,
-                    "internet": internet_ok
+                    "internet": internet_ok,
+                    # Infrastructure latency & jitter
+                    "router_latency": router_data['latency_ms'],
+                    "server_latency": server_data['latency_ms'],
+                    "internet_latency": internet_data['latency_ms'],
+                    "router_jitter": router_jitter,
+                    "server_jitter": server_jitter,
+                    "internet_jitter": internet_jitter,
+                    # Game Stats
+                    "game_enabled": game_config.get("enabled", False),
+                    "game_id": game_config.get("active_game", ""),
+                    "game_region": game_config.get("selected_region", ""),
+                    "game_latency": game_latency,
+                    "game_jitter": game_jitter,
+                    "game_loss": game_loss
                 }
                 self.sig_status_update.emit(status_dict)
 
-                # 7. Routine Task
+                # 8. Routine Task
                 self.handle_routine_screenshot()
 
             except Exception as e:
