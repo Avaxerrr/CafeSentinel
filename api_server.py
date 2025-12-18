@@ -263,19 +263,85 @@ def get_system_info():
         }), 500
 
 
-@app.route('/api/system/telemetry', methods=['GET'])
+@app.route("/api/system/telemetry", methods=["GET"])
 def get_system_telemetry():
     """
-    Returns ON-DEMAND dynamic stats (CPU, RAM, Disk).
-    Call this every 5-30 seconds from Manager App if needed.
+    Returns ON-DEMAND dynamic stats with granular control.
+
+    Query Parameters (all optional, default to basic monitoring):
+        ?cpu=1          - Include CPU usage
+        ?ram=1          - Include RAM usage
+        ?swap=1         - Include Swap usage
+        ?disk=1         - Include Disk I/O (EXPENSIVE)
+        ?network=1      - Include Network throughput
+        ?temps=1        - Include CPU/GPU temperatures
+        ?processes=1    - Include process count
+        ?gpu=1          - Include GPU stats (MEDIUM COST)
+
+    Examples:
+        GET /api/system/telemetry                    (Basic: CPU + RAM + Network)
+        GET /api/system/telemetry?disk=1&temps=1     (Custom: Add disk & temps)
+        GET /api/system/telemetry?cpu=1&gpu=1        (Gamer mode: CPU + GPU only)
     """
     try:
-        telemetry = SystemMonitor.get_telemetry()
+        # Parse query parameters (default to basic monitoring profile)
+        params = {
+            'include_cpu': request.args.get('cpu', '1') == '1',
+            'include_ram': request.args.get('ram', '1') == '1',
+            'include_swap': request.args.get('swap', '1') == '1',
+            'include_disk': request.args.get('disk', '0') == '1',  # OFF by default (expensive)
+            'include_network': request.args.get('network', '1') == '1',
+            'include_temps': request.args.get('temps', '0') == '1',  # OFF by default
+            'include_processes': request.args.get('processes', '0') == '1',  # OFF by default
+            'include_gpu': request.args.get('gpu', '0') == '1',  # OFF by default
+        }
+
+        # Get telemetry with requested fields
+        telemetry = SystemMonitor.get_telemetry(**params)
+
         return jsonify({
             "status": "success",
             "telemetry": telemetry
         })
     except Exception as e:
+        AppLogger.log(f"Telemetry API error: {e}", category="ERROR")
+        return jsonify({
+            "status": "error",
+            "message": str(e)
+        }), 500
+
+
+@app.route("/api/system/network-diagnostics", methods=["GET"])
+def get_network_diagnostics():
+    """
+    Returns advanced network diagnostics (semi-static data).
+
+    This endpoint provides:
+    - DNS servers (primary, secondary)
+    - DHCP status and server
+    - DNS suffix
+    - Connection type (Ethernet/WiFi)
+    - Public IP address (optional)
+
+    This is more expensive than /api/system/info because it:
+    - Parses ipconfig /all output
+    - May make external HTTP call for public IP
+
+    Recommended: Call this only when needed (e.g., when opening Network tab),
+    not in real-time polling loops.
+
+    Example:
+        GET /api/system/network-diagnostics
+    """
+    try:
+        diagnostics = SystemMonitor.get_network_diagnostics()
+
+        return jsonify({
+            "status": "success",
+            "diagnostics": diagnostics
+        })
+    except Exception as e:
+        AppLogger.log(f"Network diagnostics API error: {e}", category="ERROR")
         return jsonify({
             "status": "error",
             "message": str(e)

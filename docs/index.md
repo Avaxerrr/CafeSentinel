@@ -2,42 +2,20 @@
 
 ## Overview
 
-CafeSentinel is a network monitoring and occupancy tracking application for internet cafes. It monitors network infrastructure (router, server, internet gateway), tracks client PC activity, captures screenshots, and sends notifications to Discord channels.
+CafeSentinel is a network monitoring and occupancy tracking application for internet cafes. It monitors network infrastructure (router, server, internet gateway), tracks client PC activity, **monitors game server latency**, captures screenshots, and sends notifications to Discord channels.
 
 The application uses a dual-process self-healing architecture where two executables monitor each other and automatically restart on failure. All sensitive configuration and credential data is encrypted and stored in disguised file formats for security.
 
-## Architecture
+## Technical Stack
 
-### Dual-Process System
-
-```
-CafeSentinel.exe (Main Application)
-├─ PySide6 GUI (system tray + main window)
-├─ Network monitoring worker thread
-├─ Screenshot capture service
-├─ Discord notification service
-├─ Flask REST API server (port 5000)
-└─ Monitors SentinelService.exe (5-second heartbeat)
-
-SentinelService.exe (Watchdog)
-├─ Monitors CafeSentinel.exe process
-├─ Restarts main app on crash/termination
-├─ Logs lifecycle events to info.log
-└─ Runs with elevated privileges
-```
-
-### Mutual Monitoring
-- Each process checks if the other is running every 5 seconds
-- If either process terminates, the other restarts it within 2 seconds
-- Only stoppable via password-protected shutdown from main app
-- Uses process name detection via Windows tasklist command
-
-### Security Layer
-- Configuration stored encrypted as `cscf.dll` (not plaintext JSON)
-- Passwords stored encrypted as `cron.dll` 
-- Encryption uses machine-specific keys derived from hardware fingerprint
-- Log files sanitized to prevent revealing internal file structure
-- All sensitive files disguised with .dll extension to avoid casual inspection
+- **GUI Framework:** PySide6 (Qt for Python)
+- **Network Monitoring:** Raw ICMP sockets (requires admin privileges)
+- **Screenshot Capture:** mss library, output as WebP format
+- **HTTP Server:** Flask with CORS support (REST API for remote management)
+- **Encryption:** cryptography library (Fernet symmetric encryption)
+- **Notifications:** Discord webhooks via requests library
+- **Compilation:** Nuitka with optional LTO optimization
+- **Platform:** Windows only (uses Windows-specific process management)
 
 ## Project Structure
 
@@ -50,11 +28,18 @@ CafeSentinel/
 │   ├── config_manager.py            # Encrypted config singleton manager
 │   ├── discord_notifier.py          # Discord webhook client
 │   ├── event_logger.py              # CSV incident logging
+│   ├── game_server_loader.py        # Multi-game relay IP loader (NEW)
 │   ├── network_tools.py             # ICMP ping implementation
 │   ├── screen_capture.py            # Screenshot capture (mss library)
 │   ├── security_manager.py          # Password vault with Fernet encryption
 │   ├── sentinel_worker.py           # Main monitoring worker thread
 │   └── session_manager.py           # PC occupancy tracking
+├── data/
+│   └── relays/                      # Game server relay IP databases (NEW)
+│       ├── dota2_relays.json        # Dota 2 regional relay IPs
+│       ├── cs2_relays.json          # Counter-Strike 2 relay IPs
+│       ├── valorant_relays.json     # VALORANT relay IPs
+│       └── apex_relays.json         # Apex Legends relay IPs
 ├── utils/
 │   └── resource_manager.py          # Path resolution for compiled/script mode
 ├── views/
@@ -65,7 +50,7 @@ CafeSentinel/
 │       ├── network_page.py          # Network settings tab
 │       ├── monitoring_page.py       # Monitoring settings tab
 │       ├── discord_page.py          # Discord settings tab
-│       └── system_page.py           # System settings tab (log retention)
+│       └── system_page.py           # System settings tab (stealth, tray, retention)
 ├── assets/icons/                    # Icon resources
 ├── api_server.py                    # Flask REST API server
 ├── interface.py                     # Main application entry point
@@ -80,24 +65,13 @@ CafeSentinel/
 └── config_backups/                  # Encrypted config backup folder
 ```
 
-## Technical Stack
+## Documentation Index
 
-- **GUI Framework:** PySide6 (Qt for Python)
-- **Network Monitoring:** Raw ICMP sockets (requires admin privileges)
-- **Screenshot Capture:** mss library, output as WebP format
-- **HTTP Server:** Flask with CORS support (REST API for remote management)
-- **Encryption:** cryptography library (Fernet symmetric encryption)
-- **Notifications:** Discord webhooks via requests library
-- **Compilation:** Nuitka with optional LTO optimization
-- **Platform:** Windows only (uses Windows-specific process management)
-
----
-
-## Documentation Contents
-
-- [**Monitoring System**](monitoring.md) - SentinelWorker, Network Monitoring, PC Tracking
-- [**Configuration System**](configuration.md) - File Structure, Schema, API, Hot-Reload
-- [**Security System**](security.md) - Encryption, Password Management, Admin Requirements
-- [**Logging System**](logging.md) - Architecture, Rotation, Format, API Serving
-- [**Features & UI**](features.md) - Screenshots, Discord Integration, Settings Dialog
-- [**Deployment & Build**](deployment.md) - Compilation, Startup Registration, Dependencies
+| Module | Description |
+|--------|-------------|
+| **[01_System_Architecture.html](./01_System_Architecture.html)** | Core dual-process architecture, security/encryption layer, and build system details. |
+| **[02_Core_Logic.html](./02_Core_Logic.html)** | Deep dive into SentinelWorker, Watchdog, SystemTrayController, and Network Logic. |
+| **[03_Features_and_Modules.html](./03_Features_and_Modules.html)** | Specifics on Game Monitoring, Screenshot System, and Discord Integration. |
+| **[04_Configuration_Reference.html](./04_Configuration_Reference.html)** | Complete JSON schema, validation rules, hot-reload, and setup details. |
+| **[05_API_and_Logging.html](./05_API_and_Logging.html)** | REST API endpoints, logging rotation/retention, and data structures. |
+| **[06_Operations_Manual.html](./06_Operations_Manual.html)** | Deployment, troubleshooting guides, and version history. |

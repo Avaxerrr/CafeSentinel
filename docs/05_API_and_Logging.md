@@ -1,6 +1,92 @@
-# Logging System
+# API and Logging
 
-## Architecture
+## API Reference
+
+### Authentication
+Currently, the API relies on network isolation. It does not implement token-based authentication.
+**Note:** Ensure port 5000 is only accessible from the trusted management VLAN.
+
+### Flask API Server (api_server.py)
+
+REST API server for remote configuration management and log access.
+
+**Server Configuration:**
+- Runs in daemon thread (terminates with main application)
+- Binds to 0.0.0.0:5000 (accessible from network)
+- CORS enabled for cross-origin requests
+- Thread-safe config access via ConfigManager singleton
+
+**Endpoint Reference:**
+
+| Endpoint | Method | Purpose | Response |
+|----------|--------|---------|----------|
+| `/api/status` | GET | Health check | Service status and timestamp |
+| `/api/config` | GET | Retrieve configuration | Complete config object |
+| `/api/config` | POST | Update configuration | Success/error with validation message |
+| `/api/config/backups` | GET | List backup files | Array of backup filenames |
+| `/api/logs` | GET | Today's logs (smart RAM/Disk) | Array of log strings (max 5000 lines, query: ?lines=N) |
+| `/api/logs/archive` | GET | List archived logs | Array of archived log filenames |
+| `/api/logs/archive/<filename>` | GET | Retrieve specific archive | Complete archived log content |
+| `/api/logs/archive/<filename>` | DELETE | Permanently delete archive | Success/error confirmation |
+
+**Request/Response Flow:**
+- All responses use JSON format
+- Config updates validated before applying (required keys, value ranges, tray visibility rules, game monitoring defaults)
+- Automatic backup created before each config modification
+- Errors return appropriate HTTP status codes (400, 403, 404, 500)
+
+**Generic Config Handling:**
+- API does not inspect specific config fields
+- Accepts any valid JSON payload and passes to ConfigManager
+- ConfigManager handles all validation logic centrally
+- This design allows new config fields (like `game_monitoring`) to work automatically without API changes
+
+**Security Considerations:**
+- No authentication currently implemented (relies on network isolation)
+- Path traversal protection in archive access endpoints
+- Filename validation to prevent arbitrary file access
+- Permanent deletion bypasses Windows recycle bin
+
+### Example Requests
+
+**Get Status:**
+```
+GET /api/status
+```
+```
+{
+  "status": "running",
+  "version": "2.2.0",
+  "uptime_seconds": 3600,
+  "timestamp": "2025-12-11T14:30:00"
+}
+```
+
+**Update Config:**
+```
+POST /api/config
+Content-Type: application/json
+
+{
+  "targets": { ... },
+  "game_monitoring": {
+    "enabled": true,
+    "active_game": "valorant",
+    "selected_region": "sgp",
+    "sample_count": 5
+  },
+  ...
+}
+```
+
+**Get Logs (Live Tail):**
+```
+GET /api/logs?lines=100
+```
+
+## Logging System
+
+### Architecture
 
 Professional 4-phase logging system with rotation, retention, and structured categorization.
 
@@ -24,7 +110,7 @@ Professional 4-phase logging system with rotation, retention, and structured cat
 - Populated as logs are written
 - Provides real-time log access to Manager application
 
-## Log Rotation
+### Log Rotation
 
 **Daily Rotation:**
 - Occurs at midnight when date changes
@@ -48,7 +134,7 @@ Professional 4-phase logging system with rotation, retention, and structured cat
 5. Logging continues without interruption
 6. Rotation event logged in new file
 
-## Log Retention & Cleanup
+### Log Retention & Cleanup
 
 **Automatic Cleanup:**
 - Configurable retention period via `log_retention_days` setting (default: 30 days)
@@ -78,7 +164,7 @@ Professional 4-phase logging system with rotation, retention, and structured cat
 [2025-12-09 17:00:00] [LOGGER] Cleaned up 15 old log files (Retention: 30 days)
 ```
 
-## Log Format
+### Log Format
 
 Each log line follows structured categorized format:
 
@@ -98,6 +184,7 @@ Each log line follows structured categorized format:
 | `SYSTEM` | Application startup, shutdown, initialization, API server events, configuration snapshots |
 | `CONFIG` | Configuration loading, saving, validation, hot-reload events |
 | `NETWORK` | Network scanning, connectivity checks, target validation, jitter detection |
+| `GAME` | Game server monitoring, relay IP loading, latency measurements **(NEW)** |
 | `ALERT` | Network outages, failures, incidents started |
 | `RECOVERY` | Network restoration, incident resolution |
 | `DISCORD` | Discord webhook notifications, delivery status |
@@ -108,25 +195,28 @@ Each log line follows structured categorized format:
 | `LOGGER` | Log rotation, retention cleanup, archive operations |
 | `WATCHDOG` | Watchdog process lifecycle events, exit code interpretation, restart operations |
 | `ERROR` | Exceptions, failures, error conditions |
+| `WARNING` | Non-critical issues, degraded functionality |
 | `ARCHIVE` | Archive file operations (API deletion, retrieval) |
 
 **Example Log Lines:**
 ```
-[2025-12-09 05:23:15] [SYSTEM] Kernel thread attached (Singleton Mode)
-[2025-12-09 05:23:15] [SYSTEM] Settings Loaded: Interval=2s, Targets=100 PCs
-[2025-12-09 05:23:16] [CONFIG] Updated successfully
-[2025-12-09 05:23:45] [ALERT] Router DOWN | Timer Started
-[2025-12-09 05:23:50] [NETWORK] Router jitter detected (4.2s) - Below threshold (10s).
-[2025-12-09 05:24:12] [RECOVERY] Router Restored | Duration: 0:00:27
-[2025-12-09 05:25:00] [TASK] Capturing Routine Screenshot (60m)
-[2025-12-09 05:25:01] [ERROR] Screenshot Capture Failed: No image data returned (Monitor off?)
-[2025-12-09 06:00:00] [LOGGER] Cleaned up 5 old log files (Retention: 30 days)
-[2025-12-09 08:30:15] [STEALTH] Entering Stealth Mode. Tray icons hidden.
-[2025-12-09 19:00:01] [WATCHDOG] Starting CafeSentinel process (spawn mode).
-[2025-12-09 19:00:03] [WATCHDOG] CafeSentinel exited cleanly (Code 0). Stopping watchdog.
+[2025-12-10 14:30:15] [SYSTEM] Kernel thread attached (Singleton Mode)
+[2025-12-10 14:30:15] [SYSTEM] Settings Loaded: Interval=2s, Targets=100 PCs
+[2025-12-10 14:30:16] [CONFIG] Updated successfully
+[2025-12-10 14:30:16] [GAME] Game Monitor: DOTA2 | sgp | Pinging 3 servers
+[2025-12-10 14:30:45] [ALERT] Router DOWN | Timer Started
+[2025-12-10 14:30:50] [NETWORK] Router jitter detected (4.2s) - Below threshold (10s).
+[2025-12-10 14:31:12] [RECOVERY] Router Restored | Duration: 0:00:27
+[2025-12-10 14:32:00] [TASK] Capturing Routine Screenshot (60m)
+[2025-12-10 14:32:01] [ERROR] Screenshot Capture Failed: No image data returned (Monitor off?)
+[2025-12-10 14:35:10] [WARNING] Game Monitor: No IPs found for cs2/invalid_region
+[2025-12-10 15:00:00] [LOGGER] Cleaned up 5 old log files (Retention: 30 days)
+[2025-12-10 15:30:15] [STEALTH] Entering Stealth Mode. Tray icons hidden.
+[2025-12-10 19:00:01] [WATCHDOG] Starting CafeSentinel process (spawn mode).
+[2025-12-10 19:00:03] [WATCHDOG] CafeSentinel exited cleanly (Code 0). Stopping watchdog.
 ```
 
-## Smart API Log Serving
+### Smart API Log Serving
 
 **Intelligent Serving Strategy:**
 - API endpoint `/api/logs` uses smart switching based on request size
@@ -157,39 +247,10 @@ Each log line follows structured categorized format:
   "status": "success",
   "lines": 2000,
   "source": "disk",
-  "logs": ["..."]
+  "logs": ["[2025-12-09 00:00:15] [SYSTEM] ...", "..."]
 }
 ```
 
 **Fallback Behavior:**
-- If disk read fails, automatically falls back to memory buffer
-- Errors logged but service continues
-- Manager application always receives some data
-
-### API Access
-
-**Real-Time Logs (GET /api/logs):**
-- Returns today's log lines with smart RAM/Disk switching
-- Query parameter: `?lines=500` (default 500, max 5000)
-- Fast response for small requests (<500 lines)
-- Complete history for large requests (>500 lines)
-- Used by Manager for live monitoring and history review
-
-**Archive List (GET /api/logs/archive):**
-- Returns array of archived log filenames
-- Sorted newest first
-- Filenames only (content not included)
-- Used by Manager for archive browser
-
-**Archive Retrieval (GET /api/logs/archive/<filename>):**
-- Returns complete content of specific archived log
-- Filename from archive list
-- Path traversal protection enforced
-- Used by Manager to view historical logs
-
-**Archive Deletion (DELETE /api/logs/archive/<filename>):**
-- Permanently deletes archived log file
-- No recycle bin, immediate destruction
-- Requires exact filename from archive list
-- Returns error if file in use or not found
-- Security: Only allows deletion of files matching `info-*.log` pattern
+- If disk read fails, falls back to memory buffer automatically
+- If file rotation occurs during read, gracefully handles error
