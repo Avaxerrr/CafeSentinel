@@ -80,6 +80,18 @@ Configurable via `sample_count` (Default: 3). Higher counts provide more accurac
 - Recommended: 3-5 servers
 - Max: 10 servers
 
+## System Monitoring
+
+CafeSentinel provides deep visibility into the Timer PC's health and performance.
+
+- **Real-time Telemetry:** Granular monitoring of CPU usage, RAM, Disk I/O, and Network throughput.
+- **Hardware Profiling:**
+  - **CPU:** Usage per core, frequency, and temperature (via LibreHardwareMonitor).
+  - **GPU:** Real-time usage %, VRAM, and temperature (Supports NVIDIA via `py3nvml` and AMD via `LibreHardwareMonitor`).
+  - **Network:** Link speed detection (1Gbps/100Mbps), detailed interface stats, and bandwidth usage.
+- **Network Diagnostics:** On-demand extraction of DNS servers, DHCP status, Gateway IP, and public IP detection.
+- **Smart Caching:** Static hardware info (BIOS, Motherboard, USB devices) is cached to minimize system load (~0.1% CPU overhead).
+
 ## Screenshot System
 
 ### Capture Process

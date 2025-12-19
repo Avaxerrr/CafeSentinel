@@ -53,6 +53,18 @@ Ensure your firewall allows the following:
   - ICMP Echo Request (Ping targets: 8.8.8.8, Gateway, Game Relays)
   - TCP Port 5000 (Localhost loopback)
 
+## Temperature Monitoring Requirements (NEW)
+
+CafeSentinel uses a **hybrid engine** to read hardware temperatures safely on Windows:
+
+1.  **NVIDIA GPUs:** Uses the official `py3nvml` library (Driver-level access). Zero configuration required.
+2.  **AMD GPUs & CPU:** Uses `LibreHardwareMonitor` (embedded DLLs).
+    *   **Note:** This runs entirely within the `CafeSentinel.exe` process. No separate background service is required.
+
+**Troubleshooting Temperatures:**
+*   If CPU/GPU shows "N/A", ensure the latest `PyLibreHardwareMonitorLib` is installed in your Python environment.
+*   GPU usage requires an active driver (Standard NVIDIA/AMD drivers).
+
 ## Troubleshooting
 
 ### Common Issues

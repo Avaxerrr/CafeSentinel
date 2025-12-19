@@ -29,6 +29,23 @@ REST API server for remote configuration management and log access.
 | `/api/logs/archive/<filename>` | GET | Retrieve specific archive | Complete archived log content |
 | `/api/logs/archive/<filename>` | DELETE | Permanently delete archive | Success/error confirmation |
 
+### System & Telemetry Endpoints (NEW)
+
+| Endpoint | Method | Description | Parameters |
+|----------|--------|-------------|------------|
+| `/api/system/info` | GET | Returns static hardware identity (OS build, BIOS, USB devices, Network Interfaces). | None |
+| `/api/system/telemetry` | GET | Returns real-time dynamic stats. Supports granular toggles to save resources. | `?cpu=1`, `?gpu=1`, `?temps=1`, `?network=1`, `?ram=1` |
+| `/api/system/network-diagnostics` | GET | Advanced network debug info (DNS servers, DHCP status, Public IP, Connection Type). | None |
+
+**Telemetry Example Response:**
+```
+{
+  "cpu": { "usage_percent": 12.5, "temperature_c": 58.5 },
+  "gpu": { "name": "NVIDIA RTX 3060", "usage_percent": 45, "temperature_c": 65.0 },
+  "ram": { "percent": 34.2, "used_gb": 5.4 }
+}
+```
+
 **Request/Response Flow:**
 - All responses use JSON format
 - Config updates validated before applying (required keys, value ranges, tray visibility rules, game monitoring defaults)
