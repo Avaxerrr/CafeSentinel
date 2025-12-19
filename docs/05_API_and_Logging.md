@@ -33,16 +33,63 @@ REST API server for remote configuration management and log access.
 
 | Endpoint | Method | Description | Parameters |
 |----------|--------|-------------|------------|
-| `/api/system/info` | GET | Returns static hardware identity (OS build, BIOS, USB devices, Network Interfaces). | None |
-| `/api/system/telemetry` | GET | Returns real-time dynamic stats. Supports granular toggles to save resources. | `?cpu=1`, `?gpu=1`, `?temps=1`, `?network=1`, `?ram=1` |
-| `/api/system/network-diagnostics` | GET | Advanced network debug info (DNS servers, DHCP status, Public IP, Connection Type). | None |
+| `/api/system/info` | GET | Static hardware specs (CPU, RAM, GPU, VRAM, BIOS, network interfaces) | None |
+| `/api/system/clearcache` | POST | Clear hardware info cache (rebuild on next request) | None |
+| `/api/system/telemetry` | GET | Real-time dynamic stats (CPU%, temps, GPU usage, RAM%) | `?cpu=1&ram=1&swap=1&disk=1&network=1&temps=1&processes=1&gpu=1` (all optional, default: cpu/ram/network) |
+| `/api/system/network-diagnostics` | GET | Advanced network info (DNS servers, DHCP, public IP, connection type) | None |
+
+**Telemetry Query Parameters:**
+- `cpu=1`: Include CPU usage and frequency
+- `ram=1`: Include RAM usage (default ON)
+- `swap=1`: Include swap/pagefile usage (default ON)
+- `disk=1`: Include disk I/O stats (expensive, default OFF)
+- `network=1`: Include network throughput (default ON)
+- `temps=1`: Include CPU/GPU temperatures via LibreHardwareMonitor (default OFF)
+- `processes=1`: Include process count (default OFF)
+- `gpu=1`: Include GPU temp + usage (default OFF)
 
 **Telemetry Example Response:**
 ```
 {
-  "cpu": { "usage_percent": 12.5, "temperature_c": 58.5 },
-  "gpu": { "name": "NVIDIA RTX 3060", "usage_percent": 45, "temperature_c": 65.0 },
-  "ram": { "percent": 34.2, "used_gb": 5.4 }
+  "status": "success",
+  "telemetry": {
+    "cpu": { 
+      "usage_percent": 12.5, 
+      "temperature_c": 58.5,
+      "current_freq_mhz": 3600
+    },
+    "gpu": { 
+      "name": "NVIDIA GeForce RTX 3070", 
+      "usage_percent": 45, 
+      "temperature_c": 65.0,
+      "method": "LibreHardwareMonitor"
+    },
+    "ram": { 
+      "percent": 34.2, 
+      "used_gb": 5.4,
+      "total_gb": 16.0
+    },
+    "uptime": {
+      "seconds": 3600,
+      "formatted": "1:00:00"
+    }
+  }
+}
+```
+
+**Hardware Info Example Response:**
+```
+{
+  "status": "success",
+  "info": {
+    "cpu": { "model": "AMD Ryzen 7 5800H", "cores": 8 },
+    "gpu": { 
+      "models": ["NVIDIA GeForce RTX 3070"], 
+      "vram_mb": 8192,
+      "driver_version": "31.0.15.4601"
+    },
+    "ram": { "total_gb": 16.0, "speed_mhz": "3200 MHz" }
+  }
 }
 ```
 
@@ -94,6 +141,11 @@ Content-Type: application/json
   },
   ...
 }
+```
+
+**Get Telemetry with Temps:**
+```
+GET /api/system/telemetry?temps=1&gpu=1
 ```
 
 **Get Logs (Live Tail):**
@@ -201,7 +253,7 @@ Each log line follows structured categorized format:
 | `SYSTEM` | Application startup, shutdown, initialization, API server events, configuration snapshots |
 | `CONFIG` | Configuration loading, saving, validation, hot-reload events |
 | `NETWORK` | Network scanning, connectivity checks, target validation, jitter detection |
-| `GAME` | Game server monitoring, relay IP loading, latency measurements **(NEW)** |
+| `GAME` | Game server monitoring, relay IP loading, latency measurements |
 | `ALERT` | Network outages, failures, incidents started |
 | `RECOVERY` | Network restoration, incident resolution |
 | `DISCORD` | Discord webhook notifications, delivery status |
@@ -214,6 +266,8 @@ Each log line follows structured categorized format:
 | `ERROR` | Exceptions, failures, error conditions |
 | `WARNING` | Non-critical issues, degraded functionality |
 | `ARCHIVE` | Archive file operations (API deletion, retrieval) |
+| `INFO` | Hardware monitoring initialization, cache operations |
+| `DEBUG` | LibreHardwareMonitor sensor scanning (verbose) |
 
 **Example Log Lines:**
 ```
@@ -221,12 +275,15 @@ Each log line follows structured categorized format:
 [2025-12-10 14:30:15] [SYSTEM] Settings Loaded: Interval=2s, Targets=100 PCs
 [2025-12-10 14:30:16] [CONFIG] Updated successfully
 [2025-12-10 14:30:16] [GAME] Game Monitor: DOTA2 | sgp | Pinging 3 servers
+[2025-12-10 14:30:16] [INFO] Pre-initializing LHM for accurate hardware info
+[2025-12-10 14:30:17] [INFO] LibreHardwareMonitor initialized successfully
 [2025-12-10 14:30:45] [ALERT] Router DOWN | Timer Started
 [2025-12-10 14:30:50] [NETWORK] Router jitter detected (4.2s) - Below threshold (10s).
 [2025-12-10 14:31:12] [RECOVERY] Router Restored | Duration: 0:00:27
 [2025-12-10 14:32:00] [TASK] Capturing Routine Screenshot (60m)
 [2025-12-10 14:32:01] [ERROR] Screenshot Capture Failed: No image data returned (Monitor off?)
 [2025-12-10 14:35:10] [WARNING] Game Monitor: No IPs found for cs2/invalid_region
+[2025-12-10 14:35:11] [WARNING] WMIC reported 4095 MB (likely 32-bit overflow). Request temps=1 to initialize LHM.
 [2025-12-10 15:00:00] [LOGGER] Cleaned up 5 old log files (Retention: 30 days)
 [2025-12-10 15:30:15] [STEALTH] Entering Stealth Mode. Tray icons hidden.
 [2025-12-10 19:00:01] [WATCHDOG] Starting CafeSentinel process (spawn mode).

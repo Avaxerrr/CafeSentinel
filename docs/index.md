@@ -14,6 +14,7 @@ The application uses a dual-process self-healing architecture where two executab
 - **HTTP Server:** Flask with CORS support (REST API for remote management)
 - **Encryption:** cryptography library (Fernet symmetric encryption)
 - **Notifications:** Discord webhooks via requests library
+- **Hardware Monitoring:** pythonnet + LibreHardwareMonitor (CPU/GPU temps, VRAM detection)
 - **Compilation:** Nuitka with optional LTO optimization
 - **Platform:** Windows only (uses Windows-specific process management)
 
@@ -28,18 +29,21 @@ CafeSentinel/
 │   ├── config_manager.py            # Encrypted config singleton manager
 │   ├── discord_notifier.py          # Discord webhook client
 │   ├── event_logger.py              # CSV incident logging
-│   ├── game_server_loader.py        # Multi-game relay IP loader (NEW)
+│   ├── game_server_loader.py        # Multi-game relay IP loader
 │   ├── network_tools.py             # ICMP ping implementation
 │   ├── screen_capture.py            # Screenshot capture (mss library)
 │   ├── security_manager.py          # Password vault with Fernet encryption
 │   ├── sentinel_worker.py           # Main monitoring worker thread
-│   └── session_manager.py           # PC occupancy tracking
+│   ├── session_manager.py           # PC occupancy tracking
+│   └── system_monitor.py            # Hardware profiling and telemetry (NEW)
 ├── data/
-│   └── relays/                      # Game server relay IP databases (NEW)
+│   └── relays/                      # Game server relay IP databases
 │       ├── dota2_relays.json        # Dota 2 regional relay IPs
 │       ├── cs2_relays.json          # Counter-Strike 2 relay IPs
 │       ├── valorant_relays.json     # VALORANT relay IPs
 │       └── apex_relays.json         # Apex Legends relay IPs
+├── libs/
+│   └── LibreHardwareMonitor/        # Hardware monitoring DLLs (NEW)
 ├── utils/
 │   └── resource_manager.py          # Path resolution for compiled/script mode
 ├── views/

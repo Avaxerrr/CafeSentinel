@@ -1,4 +1,5 @@
 import os
+import atexit
 from datetime import datetime
 from flask import Flask, request, jsonify
 from flask_cors import CORS
@@ -11,6 +12,16 @@ CORS(app)
 
 cfg_mgr = ConfigManager.instance()
 
+# ============= CLEANUP HANDLER =============
+
+def cleanup_on_shutdown():
+    """Called when API server is shutting down."""
+    AppLogger.log("API server shutting down - cleaning up resources", category="SYSTEM")
+    SystemMonitor.cleanup_hardware_monitor()
+
+# Register cleanup handler
+atexit.register(cleanup_on_shutdown)
+
 # ============= LOGGING MIDDLEWARE =============
 
 @app.before_request
@@ -22,10 +33,11 @@ def log_request_info():
 @app.after_request
 def log_response_info(response):
     # Log errors or significant state changes
-    log_category = "SYSTEM"
     if response.status_code >= 400:
-        log_category = "ERROR"
-        AppLogger.log(f"API {request.method} {request.path} - Status: {response.status_code} {response.status}", category=log_category)
+        AppLogger.log(
+            f"API {request.method} {request.path} - Status: {response.status_code}",
+            category="ERROR"
+        )
     return response
 
 # ============= API ENDPOINTS =============
@@ -224,7 +236,7 @@ def delete_archived_log(filename):
         # PERMANENT DELETION (no recycle bin)
         os.remove(file_path)
 
-        AppLogger.log("Purged log file via API", category="ARCHIVE")  # Don't log filename (security)
+        AppLogger.log("Purged log file via API", category="ARCHIVE")
 
         return jsonify({
             "status": "success",
@@ -237,13 +249,15 @@ def delete_archived_log(filename):
             "message": "Permission denied - file may be in use"
         }), 403
     except Exception as e:
-        AppLogger.log(f"Deletion failed - {type(e).__name__}", category="ARCHIVE")  # Log error type, not details
+        AppLogger.log(f"Deletion failed - {type(e).__name__}", category="ARCHIVE")
         return jsonify({
             "status": "error",
             "message": "Deletion failed"
         }), 500
 
+
 # ============= SYSTEM INFO ENDPOINTS =============
+
 @app.route('/api/system/info', methods=['GET'])
 def get_system_info():
     """
@@ -261,6 +275,19 @@ def get_system_info():
             "status": "error",
             "message": str(e)
         }), 500
+
+
+@app.route('/api/system/clearcache', methods=['POST'])
+def clear_hardware_cache():
+    """Clear the static hardware info cache (useful after hardware changes)"""
+    try:
+        SystemMonitor.static_info_cache = None
+        return jsonify({
+            "success": True,
+            "message": "Hardware cache cleared. Next /api/system/info request will rebuild."
+        }), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 @app.route("/api/system/telemetry", methods=["GET"])
@@ -348,7 +375,8 @@ def get_network_diagnostics():
         }), 500
 
 
-# Error handlers
+# ============= ERROR HANDLERS =============
+
 @app.errorhandler(404)
 def not_found(error):
     return jsonify({
@@ -365,13 +393,19 @@ def internal_error(error):
     }), 500
 
 
+# ============= SERVER RUNNER =============
+
 def run_api_server(host='0.0.0.0', port=5000):
     """Start Flask API server"""
     try:
         AppLogger.log(f"Starting Config API on {host}:{port}", category="SYSTEM")
         app.run(host=host, port=port, debug=False, threaded=True)
+    except KeyboardInterrupt:
+        AppLogger.log("API server stopped by user", category="SYSTEM")
     except Exception as e:
         AppLogger.log(f"API server failed: {e}", category="ERROR")
+    finally:
+        cleanup_on_shutdown()
 
 
 if __name__ == '__main__':

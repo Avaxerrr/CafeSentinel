@@ -3,11 +3,12 @@ import platform
 import subprocess
 import socket
 import uuid
+import os
 from datetime import datetime, timedelta
 
-# Import AppLogger (if it causes IDE warnings, you can suppress them - the import is valid)
+# Import AppLogger
 try:
-    from models.applogger import AppLogger
+    from models.app_logger import AppLogger
 except ImportError:
     # Fallback if running standalone
     class AppLogger:
@@ -18,17 +19,18 @@ except ImportError:
 
 class SystemMonitor:
     """
-    Maximum information extraction for Timer PC hardware profiling.
-    Grabs everything psutil & wmic can provide.
+    Hybrid hardware monitoring system for Timer PC profiling.
 
-    PHASE 1 ENHANCEMENTS:
-    - Detailed network interface information
-    - OS installation date and build number
-    - Enhanced USB device parsing
-    - Default gateway detection
+    Architecture:
+    - Static info (CPU/GPU/RAM/Mobo/BIOS): WMIC (cached)
+    - Dynamic telemetry (usage/temps): psutil + LibreHardwareMonitor
+    - GPU VRAM: LibreHardwareMonitor (fixes WMIC 4GB limit)
     """
 
     static_info_cache = None
+    _hardware_monitor = None  # Persistent LHM Computer object
+    _lhm_initialized = False
+    _lhm_error = None
 
     # ========================================================================
     # STATIC HARDWARE INFORMATION (Cached)
@@ -36,27 +38,26 @@ class SystemMonitor:
 
     @classmethod
     def get_hardware_info(cls):
-        """
-        Returns COMPLETE static hardware specs (ENHANCED for Phase 1).
-        Cached after first run to avoid repeated expensive WMIC calls.
-        """
+        """Returns complete hardware specs. Cached after first run."""
         if cls.static_info_cache:
             return cls.static_info_cache
 
+        # Pre-initialize LHM for accurate VRAM detection
+        if not cls._lhm_initialized:
+            AppLogger.log("Pre-initializing LHM for accurate hardware info", category="INFO")
+            cls._initialize_hardware_monitor()
+
         info = {
-            # === SYSTEM IDENTITY (Enhanced) ===
             "system": {
                 "hostname": socket.gethostname(),
                 "local_ip": cls.get_local_ip(),
                 "mac_address": cls.get_mac_address(),
                 "os": f"{platform.system()} {platform.release()} {platform.version()}",
-                "os_build": cls.get_os_build_number(),  # NEW: Precise build (e.g., 19045)
-                "os_install_date": cls.get_os_install_date(),  # NEW: When Windows was installed
+                "os_build": cls.get_os_build_number(),
+                "os_install_date": cls.get_os_install_date(),
                 "architecture": platform.machine(),
                 "python_version": platform.python_version()
             },
-
-            # === PROCESSOR ===
             "cpu": {
                 "model": cls.get_cpu_name(),
                 "physical_cores": psutil.cpu_count(logical=False),
@@ -64,34 +65,24 @@ class SystemMonitor:
                 "max_frequency_mhz": cls.get_cpu_max_freq(),
                 "cache_size": cls.get_cpu_cache(),
             },
-
-            # === MEMORY ===
             "ram": {
                 "total_gb": round(psutil.virtual_memory().total / (1024 ** 3), 2),
                 "slots": cls.get_ram_slots(),
                 "speed_mhz": cls.get_ram_speed(),
             },
-
-            # === GRAPHICS ===
             "gpu": {
                 "models": cls.get_gpu_list(),
                 "driver_version": cls.get_gpu_driver(),
                 "vram_mb": cls.get_vram(),
             },
-
-            # === DISPLAY ===
             "monitor": {
                 "resolution": cls.get_monitor_resolution(),
                 "refresh_rate_hz": cls.get_monitor_refresh(),
             },
-
-            # === STORAGE ===
             "storage": {
                 "disk_models": cls.get_disk_models(),
                 "disk_details": cls.get_disk_details(),
             },
-
-            # === MOTHERBOARD & BIOS ===
             "motherboard": {
                 "manufacturer": cls.get_mobo_manufacturer(),
                 "model": cls.get_mobo_model(),
@@ -102,31 +93,22 @@ class SystemMonitor:
                 "release_date": cls.get_bios_date(),
                 "manufacturer": cls.get_bios_manufacturer(),
             },
-
-            # === NETWORK (MASSIVELY ENHANCED) ===
             "network": {
-                "interfaces": cls.get_detailed_network_interfaces(),  # NEW: Full interface details
-                "default_gateway": cls.get_default_gateway(),  # NEW: Gateway IP
-                # Keep legacy fields for backward compatibility
+                "interfaces": cls.get_detailed_network_interfaces(),
+                "default_gateway": cls.get_default_gateway(),
                 "adapter_name": cls.get_network_adapter(),
                 "connection_speed_mbps": cls.get_nic_speed(),
                 "adapter_mac": cls.get_adapter_mac(),
             },
-
-            # === AUDIO ===
             "audio": {
                 "devices": cls.get_audio_devices(),
             },
-
-            # === PERIPHERALS (Enhanced) ===
             "peripherals": {
-                "usb_devices": cls.get_detailed_usb_devices(),  # NEW: Better USB parsing
+                "usb_devices": cls.get_detailed_usb_devices(),
             },
-
             "timestamp": datetime.now().isoformat()
         }
 
-        # Cache the result
         cls.static_info_cache = info
         return info
 
@@ -138,27 +120,9 @@ class SystemMonitor:
     def get_telemetry(include_cpu=True, include_ram=True, include_swap=True,
                       include_disk=False, include_network=True, include_temps=False,
                       include_processes=False, include_gpu=False):
-        """
-        Returns DYNAMIC real-time stats with granular control.
-
-        Args:
-            include_cpu (bool): CPU usage % and frequency
-            include_ram (bool): RAM usage stats
-            include_swap (bool): Swap/Pagefile usage
-            include_disk (bool): Disk I/O (EXPENSIVE - only enable when needed)
-            include_network (bool): Network throughput
-            include_temps (bool): CPU/GPU temperatures (if available)
-            include_processes (bool): Process count
-            include_gpu (bool): GPU usage (MEDIUM COST - requires driver query)
-
-        Returns:
-            dict: Telemetry data based on requested fields
-        """
-        # Fix: Properly type the result dict to accept Any values
+        """Returns real-time system stats with granular control."""
         from typing import Any, Dict
-        result: Dict[str, Any] = {
-            "timestamp": datetime.now().isoformat()
-        }
+        result: Dict[str, Any] = {"timestamp": datetime.now().isoformat()}
 
         try:
             # === CPU ===
@@ -173,7 +137,6 @@ class SystemMonitor:
                     "current_freq_mhz": round(cpu_freq.current) if cpu_freq else 0,
                 }
 
-                # Add temperature to CPU section if requested
                 if include_temps:
                     temps = SystemMonitor.get_temperatures()
                     result["cpu"]["temperature_c"] = temps.get("cpu", "N/A")
@@ -197,7 +160,7 @@ class SystemMonitor:
                     "percent": swap.percent,
                 }
 
-            # === DISK (EXPENSIVE - Scans all partitions) ===
+            # === DISK ===
             if include_disk:
                 disks = []
                 partitions = psutil.disk_partitions()
@@ -207,7 +170,7 @@ class SystemMonitor:
                             usage = psutil.disk_usage(p.mountpoint)
                             io = psutil.disk_io_counters(perdisk=False)
                             disks.append({
-                                "drive": p.device.replace('\\', ''),
+                                "drive": p.device.replace('\\\\', ''),
                                 "mountpoint": p.mountpoint,
                                 "filesystem": p.fstype,
                                 "total_gb": round(usage.total / (1024 ** 3), 1),
@@ -231,7 +194,7 @@ class SystemMonitor:
                     "packets_recv": net_io.packets_recv,
                 }
 
-            # === UPTIME (Always included - ultra cheap) ===
+            # === UPTIME ===
             boot_time = datetime.fromtimestamp(psutil.boot_time())
             uptime_seconds = (datetime.now() - boot_time).total_seconds()
             result["uptime"] = {
@@ -244,57 +207,15 @@ class SystemMonitor:
             if include_processes:
                 result["processes"] = len(psutil.pids())
 
-            # === GPU (MEDIUM COST - Requires driver interaction) ===
-            # === GPU (MEDIUM COST - Requires driver interaction) ===
+            # === GPU ===
             if include_gpu:
-                gpu_data = {
-                    "usage_percent": "N/A",
-                    "memory_used_mb": "N/A",
-                    "memory_total_mb": "N/A",
-                    "memory_percent": "N/A",
-                    "temperature_c": "N/A",
-                    "name": "Unknown",
-                    "driver_version": "N/A"
+                temps = SystemMonitor.get_temperatures()
+                result["gpu"] = {
+                    "temperature_c": temps.get("gpu", "N/A"),
+                    "name": temps.get("gpu_name", "Unknown"),
+                    "usage_percent": temps.get("gpu_usage", "N/A"),
+                    "method": temps.get("method", "N/A")
                 }
-
-                # Try NVIDIA GPUs via py3nvml (Official NVIDIA library)
-                try:
-                    import py3nvml.py3nvml as nvml
-                    nvml.nvmlInit()
-                    handle = nvml.nvmlDeviceGetHandleByIndex(0)
-
-                    # GPU Usage %
-                    utilization = nvml.nvmlDeviceGetUtilizationRates(handle)
-                    gpu_data["usage_percent"] = utilization.gpu
-
-                    # VRAM Usage
-                    mem_info = nvml.nvmlDeviceGetMemoryInfo(handle)
-                    gpu_data["memory_used_mb"] = round(mem_info.used / (1024 ** 2), 1)
-                    gpu_data["memory_total_mb"] = round(mem_info.total / (1024 ** 2), 1)
-                    gpu_data["memory_percent"] = round((mem_info.used / mem_info.total) * 100, 1)
-
-                    # Temperature
-                    temp = nvml.nvmlDeviceGetTemperature(handle, nvml.NVML_TEMPERATURE_GPU)
-                    gpu_data["temperature_c"] = temp
-
-                    # GPU Name
-                    name = nvml.nvmlDeviceGetName(handle)
-                    gpu_data["name"] = name.decode('utf-8') if isinstance(name, bytes) else name
-
-                    # Driver Version
-                    driver = nvml.nvmlSystemGetDriverVersion()
-                    gpu_data["driver_version"] = driver.decode('utf-8') if isinstance(driver, bytes) else driver
-
-                    nvml.nvmlShutdown()
-
-                except ImportError:
-                    # py3nvml not installed
-                    gpu_data["usage_percent"] = "py3nvml not installed"
-                except Exception as e:
-                    # Not NVIDIA or no GPU found
-                    gpu_data["usage_percent"] = f"Detection failed: {str(e)[:50]}"
-
-                result["gpu"] = gpu_data
 
             return result
 
@@ -303,22 +224,216 @@ class SystemMonitor:
             return {"error": str(e), "timestamp": datetime.now().isoformat()}
 
     # ========================================================================
-    # PHASE 1: NEW ENHANCED METHODS
+    # LIBREHARDWAREMONITOR INTEGRATION
+    # ========================================================================
+
+    @classmethod
+    def _initialize_hardware_monitor(cls):
+        """Lazy init of LibreHardwareMonitor. Loads kernel driver once."""
+        if cls._lhm_initialized:
+            return cls._hardware_monitor is not None
+
+        cls._lhm_initialized = True
+
+        try:
+            import clr
+
+            current_dir = os.path.dirname(os.path.abspath(__file__))
+            dll_path = os.path.join(current_dir, "..", "libs", "LibreHardwareMonitor")
+            dll_path = os.path.abspath(dll_path)
+
+            if not os.path.exists(dll_path):
+                cls._lhm_error = f"DLL folder not found: {dll_path}"
+                AppLogger.log(cls._lhm_error, category="ERROR")
+                return False
+
+            dll_file = os.path.join(dll_path, "LibreHardwareMonitorLib.dll")
+            if not os.path.exists(dll_file):
+                cls._lhm_error = f"DLL file not found: {dll_file}"
+                AppLogger.log(cls._lhm_error, category="ERROR")
+                return False
+
+            clr.AddReference(dll_file)
+
+            from LibreHardwareMonitor.Hardware import Computer
+
+            cls._hardware_monitor = Computer()
+            cls._hardware_monitor.IsCpuEnabled = True
+            cls._hardware_monitor.IsGpuEnabled = True
+            cls._hardware_monitor.IsMemoryEnabled = False
+            cls._hardware_monitor.IsMotherboardEnabled = False
+            cls._hardware_monitor.IsControllerEnabled = False
+            cls._hardware_monitor.IsNetworkEnabled = False
+            cls._hardware_monitor.IsStorageEnabled = False
+
+            cls._hardware_monitor.Open()
+
+            AppLogger.log("LibreHardwareMonitor initialized successfully", category="INFO")
+            return True
+
+        except ImportError as e:
+            cls._lhm_error = f"pythonnet not installed: {e}"
+            AppLogger.log(cls._lhm_error, category="ERROR")
+            return False
+        except Exception as e:
+            cls._lhm_error = f"Failed to initialize LibreHardwareMonitor: {e}"
+            AppLogger.log(cls._lhm_error, category="ERROR")
+            return False
+
+    @classmethod
+    def get_temperatures(cls):
+        """
+        Get CPU/GPU temps and GPU usage via LibreHardwareMonitor.
+        Supports AMD Ryzen, Intel, NVIDIA, and AMD GPUs.
+        """
+        result = {
+            "cpu": "N/A",
+            "gpu": "N/A",
+            "gpu_name": "Unknown",
+            "gpu_usage": "N/A",
+            "method": "None"
+        }
+
+        if not cls._initialize_hardware_monitor():
+            result["method"] = f"Failed: {cls._lhm_error}"
+            return result
+
+        try:
+            from LibreHardwareMonitor.Hardware import SensorType
+
+            AppLogger.log("=== SCANNING HARDWARE ===", category="DEBUG")
+
+            for hardware in cls._hardware_monitor.Hardware:
+                hardware.Update()
+
+                hw_type = str(hardware.HardwareType)
+                hw_name = str(hardware.Name)
+
+                AppLogger.log(f"Hardware Found: {hw_name} (Type: {hw_type})", category="DEBUG")
+
+                for sensor in hardware.Sensors:
+                    sensor_name = str(sensor.Name)
+                    sensor_type = str(sensor.SensorType)
+                    sensor_value = sensor.Value
+
+                    AppLogger.log(
+                        f"  └─ Sensor: {sensor_name} | Type: {sensor_type} | Value: {sensor_value}",
+                        category="DEBUG"
+                    )
+
+                    # === CPU TEMPERATURE (Priority-Based) ===
+                    if sensor.SensorType == SensorType.Temperature:
+                        if any(keyword in hw_type for keyword in ["CPU", "Cpu", "cpu"]) or \
+                                any(keyword in hw_name.upper() for keyword in
+                                    ["CPU", "PROCESSOR", "RYZEN", "INTEL", "CORE"]):
+
+                            if sensor.Value is not None and sensor.Value > 0:
+                                sensor_lower = sensor_name.lower()
+
+                                # Priority 1: AMD Tctl/Tdie
+                                if "tctl" in sensor_lower or "tdie" in sensor_lower:
+                                    result["cpu"] = round(float(sensor.Value), 1)
+                                    result["method"] = "LibreHardwareMonitor"
+                                    AppLogger.log(
+                                        f"✅ CPU Temp: {sensor_name} = {result['cpu']}°C (AMD)",
+                                        category="INFO"
+                                    )
+
+                                # Priority 2: Intel Package
+                                elif "package" in sensor_lower and result["cpu"] == "N/A":
+                                    result["cpu"] = round(float(sensor.Value), 1)
+                                    result["method"] = "LibreHardwareMonitor"
+                                    AppLogger.log(
+                                        f"✅ CPU Temp: {sensor_name} = {result['cpu']}°C (Intel)",
+                                        category="INFO"
+                                    )
+
+                                # Priority 3: Core Average
+                                elif ("average" in sensor_lower or "core avg" in sensor_lower) and result[
+                                    "cpu"] == "N/A":
+                                    result["cpu"] = round(float(sensor.Value), 1)
+                                    result["method"] = "LibreHardwareMonitor"
+                                    AppLogger.log(
+                                        f"✅ CPU Temp: {sensor_name} = {result['cpu']}°C (Avg)",
+                                        category="INFO"
+                                    )
+
+                                # Priority 4: Fallback
+                                elif result["cpu"] == "N/A":
+                                    result["cpu"] = round(float(sensor.Value), 1)
+                                    result["method"] = "LibreHardwareMonitor"
+                                    AppLogger.log(
+                                        f"✅ CPU Temp: {sensor_name} = {result['cpu']}°C (Fallback)",
+                                        category="INFO"
+                                    )
+
+                    # === GPU TEMPERATURE + USAGE ===
+                    if any(keyword in hw_type for keyword in ["GPU", "Gpu", "GpuNvidia", "GpuAmd", "GpuIntel"]):
+
+                        # GPU Temperature
+                        if sensor.SensorType == SensorType.Temperature:
+                            if sensor.Value is not None and sensor.Value > 0:
+                                if result["gpu"] == "N/A":
+                                    result["gpu"] = round(float(sensor.Value), 1)
+                                    result["gpu_name"] = hw_name
+                                    result["method"] = "LibreHardwareMonitor"
+                                    AppLogger.log(
+                                        f"✅ GPU Temp: {sensor_name} = {result['gpu']}°C ({hw_name})",
+                                        category="INFO"
+                                    )
+
+                        # GPU Usage (Load)
+                        if sensor.SensorType == SensorType.Load:
+                            sensor_lower = sensor_name.lower()
+                            if "gpu core" in sensor_lower and "memory" not in sensor_lower:
+                                if sensor.Value is not None:
+                                    result["gpu_usage"] = round(float(sensor.Value), 1)
+                                    AppLogger.log(
+                                        f"✅ GPU Usage: {sensor_name} = {result['gpu_usage']}%",
+                                        category="INFO"
+                                    )
+
+            AppLogger.log("=== SCAN COMPLETE ===", category="DEBUG")
+
+            AppLogger.log(
+                f"Results: CPU={result['cpu']}°C, GPU={result['gpu']}°C ({result['gpu_name']}), GPU Usage={result['gpu_usage']}%",
+                category="INFO"
+            )
+
+        except Exception as e:
+            AppLogger.log(f"Temperature reading error: {e}", category="ERROR")
+            import traceback
+            AppLogger.log(f"Traceback: {traceback.format_exc()}", category="ERROR")
+            result["method"] = f"Read error: {str(e)[:50]}"
+
+        return result
+
+    @classmethod
+    def cleanup_hardware_monitor(cls):
+        """Close LHM driver connection. Call on app shutdown."""
+        if cls._hardware_monitor is not None:
+            try:
+                cls._hardware_monitor.Close()
+                AppLogger.log("LibreHardwareMonitor closed cleanly", category="INFO")
+            except Exception as e:
+                AppLogger.log(f"Error closing hardware monitor: {e}", category="ERROR")
+            finally:
+                cls._hardware_monitor = None
+                cls._lhm_initialized = False
+
+    # ========================================================================
+    # ADVANCED INFORMATION METHODS
     # ========================================================================
 
     @staticmethod
     def get_detailed_network_interfaces():
-        """
-        Returns comprehensive network interface details.
-        Includes: Interface name, status, speed, MAC, IPv4/IPv6 addresses.
-        """
+        """Returns active network interfaces with IPs, MACs, and link speeds."""
         try:
             interfaces = []
             stats = psutil.net_if_stats()
             addrs = psutil.net_if_addrs()
 
             for nic_name, addresses in addrs.items():
-                # Skip if interface is not in stats or is down
                 if nic_name not in stats:
                     continue
 
@@ -327,30 +442,28 @@ class SystemMonitor:
                 nic_data = {
                     "name": nic_name,
                     "status": "Up" if nic_stats.isup else "Down",
-                    "speed_mbps": nic_stats.speed,  # Link speed in Mbps
+                    "speed_mbps": nic_stats.speed,
                     "mtu": nic_stats.mtu,
                     "mac_address": "",
                     "ipv4_addresses": [],
                     "ipv6_addresses": []
                 }
 
-                # Parse all addresses for this interface
                 for addr in addresses:
-                    if addr.family == psutil.AF_LINK:  # MAC address
+                    if addr.family == psutil.AF_LINK:
                         nic_data["mac_address"] = addr.address
-                    elif addr.family == socket.AF_INET:  # IPv4
+                    elif addr.family == socket.AF_INET:
                         nic_data["ipv4_addresses"].append({
                             "ip": addr.address,
                             "netmask": addr.netmask,
                             "broadcast": addr.broadcast if addr.broadcast else "N/A"
                         })
-                    elif addr.family == socket.AF_INET6:  # IPv6
+                    elif addr.family == socket.AF_INET6:
                         nic_data["ipv6_addresses"].append({
                             "ip": addr.address,
                             "netmask": addr.netmask
                         })
 
-                # Only include interfaces that are UP and have at least one IP
                 if nic_stats.isup and (nic_data["ipv4_addresses"] or nic_data["ipv6_addresses"]):
                     interfaces.append(nic_data)
 
@@ -362,16 +475,8 @@ class SystemMonitor:
     @staticmethod
     def get_network_diagnostics():
         """
-        Advanced network diagnostics - semi-static configuration data.
-        Extracts DNS servers, DHCP status, and other connection details.
-
-        This is separate from get_detailed_network_interfaces() because:
-        - It uses heavier commands (ipconfig /all, netsh)
-        - Data changes less frequently (only when DHCP renews or settings change)
-        - Should be called on-demand, not in real-time telemetry
-
-        Returns:
-            dict: Comprehensive network diagnostics
+        Extracts DNS servers, DHCP status, gateway, and public IP.
+        Call on-demand (not real-time telemetry).
         """
         diagnostics = {
             "dns_servers": [],
@@ -385,7 +490,6 @@ class SystemMonitor:
         }
 
         try:
-            # === Method 1: Parse ipconfig /all (Most reliable on Windows) ===
             result = subprocess.check_output(
                 "ipconfig /all",
                 shell=True,
@@ -398,24 +502,19 @@ class SystemMonitor:
             for line in result.split('\n'):
                 line_stripped = line.strip()
 
-                # Detect active adapter (Ethernet or WiFi)
                 if "Ethernet adapter" in line or "Wireless LAN adapter" in line:
                     current_adapter = line.split(':')[0].strip()
                     adapter_is_active = False
 
-                    # Determine connection type
                     if "Ethernet adapter" in line and "Bluetooth" not in line:
                         diagnostics["connection_type"] = "Ethernet"
                     elif "Wireless LAN adapter" in line or "Wi-Fi" in line:
                         diagnostics["connection_type"] = "WiFi"
 
-                # Check if adapter has an IPv4 address (is active)
                 if "IPv4 Address" in line and current_adapter:
                     adapter_is_active = True
 
-                # Only parse data from active adapters
                 if adapter_is_active:
-                    # DNS Servers
                     if "DNS Servers" in line:
                         parts = line.split(':')
                         if len(parts) > 1:
@@ -423,17 +522,14 @@ class SystemMonitor:
                             if dns and dns != "":
                                 diagnostics["dns_servers"].append(dns)
                     elif line_stripped and diagnostics["dns_servers"] and line_stripped[0].isdigit():
-                        # Continuation of DNS servers list (multi-line)
                         diagnostics["dns_servers"].append(line_stripped)
 
-                    # DHCP Status
                     if "DHCP Enabled" in line:
                         if "Yes" in line:
                             diagnostics["dhcp_enabled"] = True
                         elif "No" in line:
                             diagnostics["dhcp_enabled"] = False
 
-                    # DHCP Server
                     if "DHCP Server" in line:
                         parts = line.split(':')
                         if len(parts) > 1:
@@ -441,7 +537,6 @@ class SystemMonitor:
                             if dhcp and dhcp != "":
                                 diagnostics["dhcp_server"] = dhcp
 
-                    # DNS Suffix
                     if "DNS Suffix" in line or "Connection-specific DNS Suffix" in line:
                         parts = line.split(':')
                         if len(parts) > 1:
@@ -449,7 +544,6 @@ class SystemMonitor:
                             if suffix and suffix != "":
                                 diagnostics["dns_suffix"] = suffix
 
-                    # WINS Servers (rare, but some corporate networks use them)
                     if "WINS Servers" in line:
                         parts = line.split(':')
                         if len(parts) > 1:
@@ -457,16 +551,14 @@ class SystemMonitor:
                             if wins and wins != "":
                                 diagnostics["wins_servers"].append(wins)
 
-            # === Method 2: Get Public IP (Optional - requires internet) ===
+            # Get Public IP
             try:
-                # Use a lightweight service to get public IP
                 import requests
                 response = requests.get('https://api.ipify.org?format=text', timeout=3)
                 if response.status_code == 200:
                     diagnostics["public_ip"] = response.text.strip()
             except:
-                # If internet is down or request fails, leave as N/A
-                diagnostics["public_ip"] = "Unable to detect (no internet?)"
+                diagnostics["public_ip"] = "Unable to detect"
 
             return diagnostics
 
@@ -479,15 +571,11 @@ class SystemMonitor:
 
     @staticmethod
     def get_os_install_date():
-        """
-        Gets Windows installation date using WMIC.
-        """
+        """Returns Windows installation date (YYYY-MM-DD)."""
         try:
             lines = SystemMonitor.run_wmic("wmic os get InstallDate")
             if lines and len(lines[0]) >= 8:
-                # Format: 20230520093045.000000-360 -> Extract first 8 chars (YYYYMMDD)
                 date_str = lines[0][:8]
-                # Convert to readable format: YYYY-MM-DD
                 return f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}"
             return "Unknown"
         except:
@@ -495,9 +583,7 @@ class SystemMonitor:
 
     @staticmethod
     def get_os_build_number():
-        """
-        Gets precise Windows build number (e.g., 19045 for Win10 21H2).
-        """
+        """Returns Windows build number (e.g., 19045)."""
         try:
             lines = SystemMonitor.run_wmic("wmic os get BuildNumber")
             return lines[0] if lines else platform.win32_ver()[1]
@@ -506,40 +592,31 @@ class SystemMonitor:
 
     @staticmethod
     def get_detailed_usb_devices():
-        """
-        Enhanced USB device listing with better parsing.
-        Returns human-readable device names.
-        """
+        """Returns human-readable USB device names (excludes hubs)."""
         try:
-            # Fixed: Proper escaping for WMIC command
             cmd = r'wmic path Win32_PnPEntity where "DeviceID like ''%USB%''" get Name'
             lines = SystemMonitor.run_wmic(cmd)
             devices = []
             for line in lines:
                 line = line.strip()
-                # Filter out generic/system devices
                 if line and "USB" in line and "Composite" not in line and "Hub" not in line:
                     devices.append(line)
-            return devices[:20] if devices else ["No USB devices detected"]  # Limit to 20 for sanity
+            return devices[:20] if devices else ["No USB devices detected"]
         except:
             return ["USB scan failed"]
 
     @staticmethod
     def get_default_gateway():
-        """
-        Gets the default gateway IP address.
-        """
-        # Try using netifaces if available
+        """Returns default gateway IP address."""
         try:
             import netifaces
             gws = netifaces.gateways()
             default_gw = gws.get('default', {}).get(netifaces.AF_INET)
             if default_gw:
-                return default_gw[0]  # Return the IP
+                return default_gw[0]
         except:
             pass
 
-        # Fallback: Try using ipconfig on Windows
         try:
             result = subprocess.check_output("ipconfig", shell=True, stderr=subprocess.DEVNULL).decode(errors='ignore')
             for line in result.split('\n'):
@@ -560,6 +637,7 @@ class SystemMonitor:
 
     @staticmethod
     def run_wmic(command):
+        """Execute WMIC command and return parsed lines."""
         try:
             output = subprocess.check_output(
                 command,
@@ -572,7 +650,7 @@ class SystemMonitor:
             return []
 
     # ========================================================================
-    # CPU INFO
+    # CPU INFO (WMIC)
     # ========================================================================
 
     @staticmethod
@@ -593,7 +671,7 @@ class SystemMonitor:
         return "Unknown"
 
     # ========================================================================
-    # RAM INFO
+    # RAM INFO (WMIC)
     # ========================================================================
 
     @staticmethod
@@ -607,7 +685,7 @@ class SystemMonitor:
         return f"{lines[0]} MHz" if lines else "Unknown"
 
     # ========================================================================
-    # GPU INFO
+    # GPU INFO (HYBRID)
     # ========================================================================
 
     @staticmethod
@@ -617,18 +695,61 @@ class SystemMonitor:
 
     @staticmethod
     def get_gpu_driver():
+        """Get GPU driver version via WMIC."""
         lines = SystemMonitor.run_wmic("wmic path win32_videocontroller get DriverVersion")
         return lines[0] if lines else "Unknown"
 
     @staticmethod
     def get_vram():
-        lines = SystemMonitor.run_wmic("wmic path win32_videocontroller get AdapterRAM")
-        if lines and lines[0].isdigit():
-            return round(int(lines[0]) / (1024 ** 2))
-        return 0
+        """
+        Get GPU VRAM in MB.
+        Uses LHM (accurate), falls back to WMIC (4GB limit).
+        """
+        vram = 0
+
+        # Try LHM first
+        try:
+            if SystemMonitor._hardware_monitor is not None:
+                from LibreHardwareMonitor.Hardware import SensorType
+
+                for hardware in SystemMonitor._hardware_monitor.Hardware:
+                    hw_type = str(hardware.HardwareType)
+
+                    if any(keyword in hw_type for keyword in ["GPU", "Gpu", "GpuNvidia", "GpuAmd", "GpuIntel"]):
+                        hardware.Update()
+
+                        for sensor in hardware.Sensors:
+                            sensor_name = str(sensor.Name).lower()
+
+                            if sensor.SensorType == SensorType.SmallData and \
+                                    "memory total" in sensor_name and sensor.Value is not None:
+                                vram = round(float(sensor.Value))
+                                AppLogger.log(f"VRAM: {vram} MB (LHM)", category="DEBUG")
+                                return vram
+        except Exception as e:
+            AppLogger.log(f"LHM VRAM failed: {e}", category="DEBUG")
+
+        # Fallback to WMIC
+        try:
+            lines = SystemMonitor.run_wmic("wmic path win32_videocontroller get AdapterRAM")
+            if lines and lines[0].isdigit():
+                vram_wmic = round(int(lines[0]) / (1024 ** 2))
+
+                if vram_wmic >= 4090 and vram_wmic <= 4096:
+                    AppLogger.log(
+                        f"WMIC VRAM: {vram_wmic} MB (likely overflow). Request temps=1 to initialize LHM.",
+                        category="WARNING"
+                    )
+
+                vram = vram_wmic
+                AppLogger.log(f"VRAM: {vram} MB (WMIC)", category="DEBUG")
+        except Exception as e:
+            AppLogger.log(f"WMIC VRAM failed: {e}", category="ERROR")
+
+        return vram
 
     # ========================================================================
-    # MONITOR INFO
+    # MONITOR INFO (WMIC)
     # ========================================================================
 
     @staticmethod
@@ -646,7 +767,7 @@ class SystemMonitor:
         return int(lines[0]) if lines and lines[0].isdigit() else 0
 
     # ========================================================================
-    # STORAGE INFO
+    # STORAGE INFO (WMIC)
     # ========================================================================
 
     @staticmethod
@@ -665,7 +786,7 @@ class SystemMonitor:
         return details if details else ["Unknown"]
 
     # ========================================================================
-    # MOTHERBOARD INFO
+    # MOTHERBOARD INFO (WMIC)
     # ========================================================================
 
     @staticmethod
@@ -684,7 +805,7 @@ class SystemMonitor:
         return lines[0] if lines else "Unknown"
 
     # ========================================================================
-    # BIOS INFO
+    # BIOS INFO (WMIC)
     # ========================================================================
 
     @staticmethod
@@ -703,7 +824,7 @@ class SystemMonitor:
         return lines[0] if lines else "Unknown"
 
     # ========================================================================
-    # NETWORK INFO (Legacy methods - kept for compatibility)
+    # NETWORK INFO (WMIC - Legacy)
     # ========================================================================
 
     @staticmethod
@@ -724,7 +845,7 @@ class SystemMonitor:
         return lines[0] if lines else "00:00:00:00:00:00"
 
     # ========================================================================
-    # AUDIO INFO
+    # AUDIO INFO (WMIC)
     # ========================================================================
 
     @staticmethod
@@ -733,108 +854,12 @@ class SystemMonitor:
         return lines if lines else ["Unknown Audio"]
 
     # ========================================================================
-    # TEMPERATURE (LIMITED ON WINDOWS)
-    # ========================================================================
-
-    @staticmethod
-    def get_temperatures():
-        """
-        Get CPU and GPU temperatures using embedded LibreHardwareMonitor DLLs.
-
-        Uses hybrid approach:
-        - NVIDIA GPUs: py3nvml (official NVIDIA library - fastest)
-        - CPU + AMD GPUs: pythonnet + PyLibreHardwareMonitorLib DLLs
-
-        Returns:
-            dict: {"cpu": temp_or_NA, "gpu": temp_or_NA, "gpu_name": "...", "method": "..."}
-        """
-        result = {
-            "cpu": "N/A",
-            "gpu": "N/A",
-            "gpu_name": "Unknown",
-            "method": "None"
-        }
-
-        # === METHOD 1: NVIDIA Official Library (Best for NVIDIA GPUs) ===
-        try:
-            import py3nvml.py3nvml as nvml
-            nvml.nvmlInit()
-            handle = nvml.nvmlDeviceGetHandleByIndex(0)
-
-            # Get GPU temperature
-            gpu_temp = nvml.nvmlDeviceGetTemperature(handle, nvml.NVML_TEMPERATURE_GPU)
-            result["gpu"] = round(gpu_temp, 1)
-
-            # Get GPU name
-            gpu_name = nvml.nvmlDeviceGetName(handle)
-            result["gpu_name"] = gpu_name.decode('utf-8') if isinstance(gpu_name, bytes) else gpu_name
-
-            result["method"] = "NVML (Official NVIDIA)"
-            nvml.nvmlShutdown()
-        except ImportError:
-            pass
-        except Exception:
-            pass
-
-        # === METHOD 2: pythonnet + LibreHardwareMonitor DLLs (CPU + AMD fallback) ===
-        try:
-            import clr
-            from PyLibreHardwareMonitorLib import dll
-
-            # Add reference to the latest LibreHardwareMonitor DLL
-            clr.AddReference(dll['latest'])
-
-            # Import .NET namespaces
-            from LibreHardwareMonitor.Hardware import Computer, SensorType
-
-            # Initialize hardware monitor
-            computer = Computer()
-            computer.IsCpuEnabled = True
-            computer.IsGpuEnabled = True
-            computer.Open()
-
-            # Scan all hardware
-            for hardware in computer.Hardware:
-                hardware.Update()
-
-                # CPU Temperature
-                if "CPU" in str(hardware.HardwareType):
-                    for sensor in hardware.Sensors:
-                        if sensor.SensorType == SensorType.Temperature:
-                            if sensor.Value is not None and sensor.Value > 0:
-                                # Use first valid CPU temp sensor (usually Package temp)
-                                if result["cpu"] == "N/A":
-                                    result["cpu"] = round(float(sensor.Value), 1)
-                                    if result["method"] == "None":
-                                        result["method"] = "LibreHardwareMonitor"
-                                    elif result["method"] == "NVML (Official NVIDIA)":
-                                        result["method"] = "Hybrid (NVML + LHM)"
-
-                # GPU Temperature (only if NVML failed - AMD case)
-                if result["gpu"] == "N/A" and "GPU" in str(hardware.HardwareType):
-                    for sensor in hardware.Sensors:
-                        if sensor.SensorType == SensorType.Temperature:
-                            if sensor.Value is not None and sensor.Value > 0:
-                                result["gpu"] = round(float(sensor.Value), 1)
-                                result["gpu_name"] = str(hardware.Name)
-                                result["method"] = "LibreHardwareMonitor"
-
-            # Cleanup
-            computer.Close()
-
-        except ImportError as e:
-            AppLogger.log(f"pythonnet not installed: {e}", category="DEBUG")
-        except Exception as e:
-            AppLogger.log(f"LibreHardwareMonitor DLL error: {e}", category="DEBUG")
-
-        return result
-
-    # ========================================================================
-    # MAC & IP
+    # BASIC UTILITIES
     # ========================================================================
 
     @staticmethod
     def get_mac_address():
+        """Returns primary MAC address."""
         try:
             mac = ':'.join(('%012x' % uuid.getnode())[ele:ele + 2] for ele in range(0, 12, 2))
             return mac.upper()
@@ -843,6 +868,7 @@ class SystemMonitor:
 
     @staticmethod
     def get_local_ip():
+        """Returns local IP address."""
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.settimeout(0.1)

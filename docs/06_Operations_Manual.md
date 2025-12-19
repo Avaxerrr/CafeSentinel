@@ -6,15 +6,22 @@
 
 1. **Prerequisites:**
    - Windows 10/11 (64-bit)
-   - Administrator privileges (for ICMP sockets)
+   - Administrator privileges (for ICMP sockets and hardware monitoring)
    - .NET Framework 4.8 (standard on modern Windows)
+   - Python 3.9+ (if running from source)
 
-2. **File Placement:**
+2. **Python Dependencies (Source Mode):**
+   ```
+   pip install PySide6 requests flask flask-cors cryptography mss psutil wmi pythonnet
+   ```
+
+3. **File Placement:**
    - Copy `CafeSentinel.exe` and `SentinelService.exe` to installation folder (e.g., `C:\Program Files\CafeSentinel\`)
    - Ensure `assets/` folder is present
    - Ensure `data/relays/` folder is present for game monitoring
+   - Ensure `libs/LibreHardwareMonitor/` folder with DLLs is present
 
-3. **Initial Launch:**
+4. **Initial Launch:**
    - Right-click `CafeSentinel.exe` -> "Run as Administrator"
    - Complete the First Run Setup Wizard to create passwords
 
@@ -53,17 +60,26 @@ Ensure your firewall allows the following:
   - ICMP Echo Request (Ping targets: 8.8.8.8, Gateway, Game Relays)
   - TCP Port 5000 (Localhost loopback)
 
-## Temperature Monitoring Requirements (NEW)
+## Hardware Monitoring System (NEW)
 
-CafeSentinel uses a **hybrid engine** to read hardware temperatures safely on Windows:
+CafeSentinel uses a **Hybrid+ architecture** for hardware monitoring:
 
-1.  **NVIDIA GPUs:** Uses the official `py3nvml` library (Driver-level access). Zero configuration required.
-2.  **AMD GPUs & CPU:** Uses `LibreHardwareMonitor` (embedded DLLs).
-    *   **Note:** This runs entirely within the `CafeSentinel.exe` process. No separate background service is required.
+**Architecture:**
+- **Static Info:** WMIC (CPU model, RAM, GPU model, BIOS) - Fast, cached
+- **VRAM Detection:** LibreHardwareMonitor primary, WMIC fallback
+- **Dynamic Temps:** LibreHardwareMonitor (CPU/GPU temperatures)
+- **System Stats:** psutil (CPU usage, RAM usage, network I/O)
 
-**Troubleshooting Temperatures:**
-*   If CPU/GPU shows "N/A", ensure the latest `PyLibreHardwareMonitorLib` is installed in your Python environment.
-*   GPU usage requires an active driver (Standard NVIDIA/AMD drivers).
+**Key Features:**
+- Fixes WMIC 32-bit overflow bug (previously limited VRAM to 4GB)
+- Lazy initialization (driver only loaded when needed)
+- Automatic cleanup on shutdown
+- Supports AMD Ryzen, Intel, NVIDIA, and AMD GPUs
+
+**Requirements:**
+- Admin privileges (kernel driver access)
+- pythonnet library installed
+- LibreHardwareMonitorLib.dll in `libs/` folder
 
 ## Troubleshooting
 
@@ -89,6 +105,14 @@ CafeSentinel uses a **hybrid engine** to read hardware temperatures safely on Wi
 - **Cause:** Game monitoring disabled or region blocked.
 - **Fix:** Check `game_monitoring.enabled` in config. Verify firewall allows outbound ICMP to relay IPs.
 
+**6. GPU VRAM shows 4095 MB (Wrong Value)**
+- **Cause:** WMIC 32-bit overflow, LibreHardwareMonitor not initialized.
+- **Fix:** Request telemetry with `?temps=1` to initialize LHM, then clear cache via `POST /api/system/clearcache`.
+
+**7. CPU/GPU Temperature shows "N/A"**
+- **Cause:** LibreHardwareMonitor not installed or driver failed to load.
+- **Fix:** Ensure `pythonnet` is installed and `libs/LibreHardwareMonitor/` exists. Check logs for `[ERROR]` messages.
+
 ### Log Analysis
 
 Use the log files in `probes/` to diagnose issues.
@@ -96,6 +120,7 @@ Use the log files in `probes/` to diagnose issues.
 - Look for `[ERROR]` tags for crashes.
 - Look for `[WATCHDOG]` tags to see if the app is restarting frequently.
 - Look for `[NETWORK]` tags to analyze jitter patterns.
+- Look for `[INFO]` tags for hardware monitoring initialization status.
 
 ### Debug Mode
 
@@ -127,9 +152,15 @@ CafeSentinel is designed for minimal footprint:
 - 3-5 extra pings per cycle.
 - Minimal impact on bandwidth.
 
+**Hardware Monitoring Cost:**
+- LibreHardwareMonitor driver loaded once, kept in memory.
+- Temperature reads: <1ms per sensor.
+- No background processes required.
+
 ### Optimization Strategies
 
 - **LTO (Link Time Optimization):** Enabled in Nuitka build for 20% faster startup.
 - **WebP Compression:** Reduces screenshot size by 90% vs PNG, saving disk space and upload bandwidth.
 - **Thread Pooling:** Screenshot uploads use dedicated threads to avoid blocking the monitoring loop.
 - **Smart Sleep:** Monitoring loop dynamically adjusts sleep time to maintain precise intervals.
+- **Lazy Loading:** LibreHardwareMonitor only initialized when temperature telemetry requested.

@@ -104,6 +104,7 @@ All log messages sanitized to prevent information disclosure.
 
 - Application requires administrator privileges to run
 - Required for raw ICMP socket creation (network monitoring)
+- Required for LibreHardwareMonitor kernel driver access (temps/VRAM)
 - Self-elevates on startup if not running as admin
 - Watchdog service also runs with elevated privileges
 - API server inherits admin privileges from main process
@@ -134,5 +135,12 @@ python -m nuitka --standalone --onefile --enable-plugin=pyside6 --include-data-d
 - `flask`, `flask-cors`: API server
 - `cryptography`: Encryption services
 - `mss`: Screenshot capture
-- `psutil`: Process management
+- `psutil`: Process and system monitoring
 - `wmi`: Hardware fingerprinting
+- `pythonnet`: .NET interop for LibreHardwareMonitor (NEW)
+
+**Hardware Monitoring (NEW):**
+- `LibreHardwareMonitorLib.dll`: Kernel-level hardware access
+- Located in `libs/LibreHardwareMonitor/` directory
+- Provides CPU/GPU temps and accurate VRAM detection for >4GB GPUs
+- Lazy-loaded (only initialized when telemetry requested with temps=1)
