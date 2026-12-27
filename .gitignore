@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+
+# Build artifacts
+dist/
+build/
+*.egg-info/
+
+# IDE
+.idea/
+.vscode/
+*.pyc
+
+# Application runtime files
+config_backups/
+probes/
+sentinel_logs/
+cscf.dll
+cron.dll
+info.log
+
+# OS
+.DS_Store
+Thumbs.db
